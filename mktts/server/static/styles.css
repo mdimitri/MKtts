@@ -240,3 +240,29 @@ canvas { background: #070b13; border: 1px solid var(--border); border-radius: 6p
   z-index: 50;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
 }
+
+.mk-tooltip {
+  position: fixed;
+  z-index: 9999;
+  max-width: 310px;
+  background: #0f172a;
+  color: #f1f5f9;
+  border: 1px solid var(--accent);
+  border-radius: 8px;
+  padding: 8px 11px;
+  font-size: 12px;
+  line-height: 1.45;
+  pointer-events: none;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.6);
+  transition: opacity 0.12s ease;
+}
+
+[data-tip] {
+  cursor: help;
+}
+button[data-tip], select[data-tip], a[data-tip], input[type="checkbox"][data-tip] {
+  cursor: pointer;
+}
+input[type="text"][data-tip], input[type="number"][data-tip], textarea[data-tip] {
+  cursor: text;
+}

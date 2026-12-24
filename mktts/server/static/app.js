@@ -206,7 +206,7 @@
           <td>${ep.duration_sec ? fmtTime(ep.duration_sec) : "—"}</td>
           <td>${ep.clip_count || 0}</td>
           <td><span class="pill ${ep.status}">${ep.status}</span></td>
-          <td><button class="btn sm primary" data-proc="${ep.id}" ${ep.caption_path ? "" : "disabled"}>Process</button></td>
+          <td><button class="btn sm primary" data-proc="${ep.id}" data-tip="Convert to 24 kHz WAV, parse Macedonian captions, slice into 2–10s clips, filter outliers, and split train/val." ${ep.caption_path ? "" : "disabled"}>Process</button></td>
         `;
         tbody.appendChild(tr);
       });
@@ -511,7 +511,7 @@
         <td>${p.rtf ?? "—"}</td>
         <td>${p.mcd_db ?? "—"}</td>
         <td>${p.text.slice(0, 58)}${p.text.length > 58 ? "…" : ""}</td>
-        <td><button class="btn sm" data-play="${p.id}">Play</button></td>
+        <td><button class="btn sm" data-play="${p.id}" data-tip="Play this synthesized Macedonian audio clip and display its waveform and spectrogram.">Play</button></td>
       `;
       tbody.appendChild(tr);
     });
@@ -588,7 +588,7 @@
       if (state.compareIds.size < 3) state.compareIds.add(r.id);
       const tr = document.createElement("tr");
       tr.innerHTML = `
-        <td><input type="checkbox" data-cmp="${r.id}" ${state.compareIds.has(r.id) ? "checked" : ""} /></td>
+        <td><input type="checkbox" data-cmp="${r.id}" data-tip="Toggle to overlay this experiment's held-out validation loss curve in the chart below." ${state.compareIds.has(r.id) ? "checked" : ""} /></td>
         <td><strong>${r.name}</strong></td>
         <td>${r.architecture} / ${r.mode}</td>
         <td><span class="pill ${r.status}">${r.status}</span></td>
@@ -715,6 +715,63 @@
     await Promise.all([refreshDataset(), refreshRunsList(), refreshPreviews()]);
     connectWS();
   }
+
+  // ---- Interactive Scientific Tooltip Engine ----
+  (function initTooltips() {
+    const tipEl = $("mk-tooltip");
+    if (!tipEl) return;
+    let activeTarget = null;
+
+    function positionTip(e) {
+      const pad = 14;
+      const rect = tipEl.getBoundingClientRect();
+      let x = e.clientX + pad;
+      let y = e.clientY + pad;
+      if (x + rect.width > window.innerWidth - 10) {
+        x = Math.max(10, e.clientX - rect.width - pad);
+      }
+      if (y + rect.height > window.innerHeight - 10) {
+        y = Math.max(10, e.clientY - rect.height - pad);
+      }
+      tipEl.style.left = `${x}px`;
+      tipEl.style.top = `${y}px`;
+    }
+
+    document.addEventListener("mouseover", (e) => {
+      const target = e.target.closest("[data-tip]");
+      if (!target) return;
+      const text = target.getAttribute("data-tip");
+      if (!text) return;
+      activeTarget = target;
+      tipEl.textContent = text;
+      tipEl.classList.remove("hidden");
+      positionTip(e);
+    });
+
+    document.addEventListener("mousemove", (e) => {
+      if (!activeTarget || tipEl.classList.contains("hidden")) return;
+      positionTip(e);
+    });
+
+    document.addEventListener("mouseout", (e) => {
+      if (!activeTarget) return;
+      const related = e.relatedTarget ? e.relatedTarget.closest("[data-tip]") : null;
+      if (related === activeTarget) return;
+      if (related && related.getAttribute("data-tip")) {
+        activeTarget = related;
+        tipEl.textContent = related.getAttribute("data-tip");
+        positionTip(e);
+      } else {
+        activeTarget = null;
+        tipEl.classList.add("hidden");
+      }
+    });
+
+    document.addEventListener("scroll", () => {
+      activeTarget = null;
+      tipEl.classList.add("hidden");
+    }, true);
+  })();
 
   init().catch((err) => toast(`Init error: ${err.message}`, 6000));
 })();
