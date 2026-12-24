@@ -101,37 +101,97 @@ def parse_srt_or_vtt(path: Path) -> list[CaptionSegment]:
 
 
 def parse_json3(path: Path) -> list[CaptionSegment]:
-    """Parse YouTube json3 word-level captions into clean timed cues."""
+    """
+    Parse YouTube json3 at the WORD level using exact (tStartMs + tOffsetMs) timestamps,
+    then re-group into exact sentence-level cues so cuts never happen mid-phrase.
+    """
     data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
     events = data.get("events", [])
-    cues: list[CaptionSegment] = []
 
+    # 1. Extract every spoken word with exact start time
+    words: list[dict[str, float | str | bool]] = []
     for ev in events:
         segs = ev.get("segs")
         if not segs:
             continue
-        t_start_ms = ev.get("tStartMs", 0)
-        d_dur_ms = ev.get("dDurationMs", 0)
-        raw_text = "".join(s.get("utf8", "") for s in segs)
-        text, spk_change = clean_caption_text(raw_text)
-        if not text:
-            continue
-        start = t_start_ms / 1000.0
-        # Use last word offset if available for tighter spoken end
-        last_offset = max((int(s.get("tOffsetMs", 0)) for s in segs), default=0)
-        est_dur_ms = max(last_offset + 350, min(d_dur_ms, max(600, len(text) * 95)))
-        end = (t_start_ms + max(est_dur_ms, 200)) / 1000.0
-        if cues and start < cues[-1].end_sec:
-            cues[-1].end_sec = round(max(cues[-1].start_sec + 0.08, start), 3)
-        cues.append(
-            CaptionSegment(
-                start_sec=round(start, 3),
-                end_sec=round(end, 3),
-                text=text,
-                speaker_change=spk_change,
-            )
-        )
+        ev_start_ms = int(ev.get("tStartMs", 0))
+        for seg in segs:
+            raw_tok = seg.get("utf8", "")
+            if not raw_tok or raw_tok == "\n":
+                continue
+            tok, spk_change = clean_caption_text(raw_tok)
+            if not tok:
+                continue
+            offset_ms = int(seg.get("tOffsetMs", 0))
+            t_sec = round((ev_start_ms + offset_ms) / 1000.0, 3)
+            # Split multi-word tokens cleanly if any exist inside one seg
+            sub_words = tok.split()
+            for idx, sw in enumerate(sub_words):
+                words.append(
+                    {
+                        "start": t_sec,
+                        "text": sw,
+                        "speaker_change": spk_change and idx == 0,
+                    }
+                )
 
+    if not words:
+        return []
+
+    # 2. Compute each word's spoken end time from the next word's start time
+    for i, w in enumerate(words):
+        est_dur = max(0.18, min(0.85, len(str(w["text"])) * 0.075))
+        if i + 1 < len(words):
+            next_start = float(words[i + 1]["start"])
+            gap = next_start - float(w["start"])
+            if 0.0 < gap <= est_dur + 0.35:
+                w["end"] = next_start
+            elif gap > est_dur + 0.35:
+                w["end"] = round(float(w["start"]) + est_dur, 3)
+            else:
+                w["end"] = round(float(w["start"]) + 0.12, 3)
+        else:
+            w["end"] = round(float(w["start"]) + est_dur, 3)
+
+    # 3. Group words into clean sentence/clause cues (splitting on . ? !, >>, or >0.65s pause)
+    cues: list[CaptionSegment] = []
+    cur_start = float(words[0]["start"])
+    cur_end = float(words[0]["end"])
+    cur_spk = bool(words[0]["speaker_change"])
+    cur_words = [str(words[0]["text"])]
+
+    def flush_words() -> None:
+        txt = _WHITESPACE_RE.sub(" ", " ".join(cur_words)).strip()
+        if txt and cur_end > cur_start:
+            cues.append(
+                CaptionSegment(
+                    start_sec=round(cur_start, 3),
+                    end_sec=round(cur_end, 3),
+                    text=txt,
+                    speaker_change=cur_spk,
+                )
+            )
+
+    for w in words[1:]:
+        w_start = float(w["start"])
+        w_end = float(w["end"])
+        w_text = str(w["text"])
+        w_spk = bool(w["speaker_change"])
+        gap = w_start - cur_end
+        prev_ended_sentence = cur_words[-1].endswith((".", "?", "!"))
+        cur_dur = cur_end - cur_start
+
+        if w_spk or prev_ended_sentence or gap > 0.65 or cur_dur >= 8.5:
+            flush_words()
+            cur_start = w_start
+            cur_end = w_end
+            cur_spk = w_spk
+            cur_words = [w_text]
+        else:
+            cur_end = max(cur_end, w_end)
+            cur_words.append(w_text)
+
+    flush_words()
     return cues
 
 

@@ -145,3 +145,57 @@ def bulk_filter_speaker(db: Database, keep_speaker: str) -> dict[str, Any]:
         "rejected_other_clips": cur_rej.rowcount,
         "restored_target_clips": cur_keep.rowcount,
     }
+
+
+def match_target_voice(
+    db: Database,
+    reference_clip_id: str,
+    threshold: float = 0.92,
+) -> dict[str, Any]:
+    """
+    Scale-safe multi-podcast voice isolation:
+    Compare every clip across ALL podcasts against a single reference clip's voiceprint.
+    Clips with cosine similarity >= threshold are labeled 'target_voice' (approved if clean);
+    all guests/other speakers are labeled 'other_voice' and rejected.
+    """
+    ref_clip = db.get_clip(reference_clip_id)
+    if not ref_clip:
+        raise ValueError(f"Reference clip {reference_clip_id} not found")
+    ref_emb = _extract_speaker_embedding(Path(ref_clip["wav_path"]))
+    if ref_emb is None:
+        raise ValueError("Could not extract voiceprint from reference clip")
+
+    clips = db.list_clips(limit=100_000, offset=0)["items"]
+    matched = 0
+    rejected = 0
+    updates: list[tuple[str, str, str, str]] = []
+
+    for c in clips:
+        emb = _extract_speaker_embedding(Path(c["wav_path"]))
+        if emb is None:
+            continue
+        sim = float(np.dot(ref_emb, emb))
+        if sim >= threshold:
+            matched += 1
+            # Restore if previously rejected only as other_speaker
+            new_status = "approved" if c["reject_reason"] in ("", "other_speaker") else c["status"]
+            new_reason = "" if c["reject_reason"] == "other_speaker" else c["reject_reason"]
+            updates.append(("target_voice", new_status, new_reason, c["id"]))
+        else:
+            rejected += 1
+            new_status = "rejected"
+            new_reason = c["reject_reason"] or "other_speaker"
+            updates.append(("other_voice", new_status, new_reason, c["id"]))
+
+    with db.connect() as conn:
+        conn.executemany(
+            "UPDATE clips SET speaker = ?, status = ?, reject_reason = ? WHERE id = ?",
+            updates,
+        )
+
+    return {
+        "reference_clip_id": reference_clip_id,
+        "threshold": threshold,
+        "matched_clips": matched,
+        "rejected_other_clips": rejected,
+    }

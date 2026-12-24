@@ -18,7 +18,7 @@ from ..dataset.processor import (
     process_episode,
     scan_input_directory,
 )
-from ..dataset.speaker import bulk_filter_speaker, cluster_speakers
+from ..dataset.speaker import bulk_filter_speaker, cluster_speakers, match_target_voice
 from ..db import Database
 from ..inference.synthesizer import synthesize_preview
 from ..telemetry import sample_system_telemetry
@@ -319,6 +319,14 @@ def api_cluster_speakers(n_speakers: int = 2) -> dict[str, Any]:
 @app.post("/api/dataset/keep-speaker")
 def api_keep_speaker(speaker: str = "spk_0") -> dict[str, Any]:
     return bulk_filter_speaker(db, keep_speaker=speaker)
+
+
+@app.post("/api/dataset/match-voice/{clip_id}")
+def api_match_voice(clip_id: str, threshold: float = 0.92) -> dict[str, Any]:
+    try:
+        return match_target_voice(db, reference_clip_id=clip_id, threshold=threshold)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 # ---- Training Runs ----

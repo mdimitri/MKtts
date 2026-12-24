@@ -17,7 +17,7 @@ from ..db import Database
 from .captions import merge_into_utterances, parse_captions
 
 AUDIO_EXTS = {".m4a", ".mp3", ".wav", ".flac", ".ogg", ".opus", ".mp4", ".webm", ".mkv"}
-CAPTION_EXTS = (".json3", ".mk.srt", ".srt", ".mk.vtt", ".vtt")
+CAPTION_EXTS = (".mk.json3", ".mk-orig.json3", ".json3", ".mk.srt", ".srt", ".mk.vtt", ".vtt")
 
 
 def get_ffmpeg_exe() -> str:
@@ -44,15 +44,20 @@ def _find_matching_caption(audio_path: Path) -> tuple[Path | None, str | None]:
     for ext in CAPTION_EXTS:
         candidate = parent / f"{stem}{ext}"
         if candidate.exists():
-            fmt = "json3" if ext == ".json3" else ("vtt" if "vtt" in ext else "srt")
+            fmt = "json3" if "json3" in ext else ("vtt" if "vtt" in ext else "srt")
             return candidate, fmt
-    # Fallback: fuzzy match by video ID in brackets [xxxxxxxxxxx]
+    # Fallback: fuzzy match by video ID in brackets [xxxxxxxxxxx], preferring json3 over srt
     if "[" in stem and "]" in stem:
         vid_tag = stem[stem.rfind("[") : stem.rfind("]") + 1]
-        for p in parent.iterdir():
-            if p.is_file() and vid_tag in p.name and p.suffix.lower() in {".json3", ".srt", ".vtt"}:
-                fmt = p.suffix.lower().lstrip(".")
-                return p, fmt
+        matches = [
+            p
+            for p in parent.iterdir()
+            if p.is_file() and vid_tag in p.name and p.suffix.lower() in {".json3", ".srt", ".vtt"}
+        ]
+        matches.sort(key=lambda p: (0 if p.suffix.lower() == ".json3" else 1, p.name))
+        if matches:
+            p = matches[0]
+            return p, p.suffix.lower().lstrip(".")
     return None, None
 
 
@@ -303,8 +308,10 @@ def process_episode(
         if idx % 25 == 0:
             emit("slicing", 45 + (45 * idx / total_utts), f"Sliced {idx}/{total_utts} clips...")
 
-    emit("indexing", 95, "Saving clip metadata to SQLite...")
+    emit("indexing", 95, "Saving clip metadata to SQLite & cleaning temp WAV...")
     db.replace_episode_clips(episode_id, clip_records)
+    # Remove large temporary full-episode WAV so 10-20 long podcasts don't waste GBs of disk
+    full_wav_path.unlink(missing_ok=True)
     approved = sum(1 for c in clip_records if c["status"] == "approved")
     emit("done", 100, f"Done: {approved}/{len(clip_records)} clips approved.")
     return {

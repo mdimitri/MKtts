@@ -352,6 +352,21 @@
   $("btn-refresh-clips").addEventListener("click", refreshClips);
   $("btn-clip-approve").addEventListener("click", () => saveClipDecision("approved"));
   $("btn-clip-reject").addEventListener("click", () => saveClipDecision("rejected"));
+  $("btn-match-voice").addEventListener("click", async () => {
+    if (!state.selectedClipId) return toast("Select a clean clip of your target speaker first.");
+    const thrStr = prompt("Voiceprint cosine similarity threshold (0.85 = looser, 0.92 = balanced, 0.96 = strict):", "0.92");
+    if (!thrStr) return;
+    const thr = Number(thrStr);
+    if (Number.isNaN(thr) || thr <= 0.5 || thr >= 1.0) return toast("Enter a threshold between 0.50 and 0.99.");
+    toast("Matching target voice across all podcast clips...");
+    try {
+      const res = await api(`/api/dataset/match-voice/${state.selectedClipId}?threshold=${thr}`, { method: "POST" });
+      toast(`Matched ${res.matched_clips} target-voice clips; rejected ${res.rejected_other_clips} other-speaker clips.`, 5500);
+      await refreshDataset();
+    } catch (err) {
+      toast(`Voice match failed: ${err.message}`);
+    }
+  });
 
   // Rapid curation keyboard shortcuts on Tab 1
   document.addEventListener("keydown", async (e) => {
