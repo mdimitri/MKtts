@@ -1,0 +1,70 @@
+@echo off
+setlocal enabledelayedexpansion
+cd /d "%~dp0"
+
+title MKtts - Macedonian TTS Scientific Workstation
+set "HOST=127.0.0.1"
+set "PORT=8765"
+set "URL=http://%HOST%:%PORT%"
+set "VENV_DIR=%~dp0.venv"
+set "PY_EXE=%VENV_DIR%\Scripts\python.exe"
+
+echo ============================================================
+echo   MKtts Scientific Workstation (Trainer / Validator / UI)
+echo ============================================================
+
+if not exist "input" mkdir "input"
+if not exist "processed" mkdir "processed"
+if not exist "runs" mkdir "runs"
+
+:: Locate Python 3.12+ or uv
+set "SYS_PY="
+if exist "%LOCALAPPDATA%\Programs\Python\Python312\python.exe" (
+    set "SYS_PY=%LOCALAPPDATA%\Programs\Python\Python312\python.exe"
+)
+
+if not exist "%PY_EXE%" (
+    echo [1/3] Creating virtual environment in .venv ...
+    where uv >nul 2>&1
+    if !errorlevel! equ 0 (
+        uv venv "%VENV_DIR%" --python 3.12
+    ) else if defined SYS_PY (
+        "!SYS_PY!" -m venv "%VENV_DIR%"
+    ) else (
+        python -m venv "%VENV_DIR%"
+    )
+    if not exist "%PY_EXE%" (
+        echo [ERROR] Failed to create .venv. Please install Python 3.12+.
+        pause
+        exit /b 1
+    )
+)
+
+:: Check if core dependencies are installed
+"%PY_EXE%" -c "import fastapi, uvicorn, psutil, soundfile, scipy, imageio_ffmpeg, yaml" >nul 2>&1
+if errorlevel 1 (
+    echo [2/3] Installing MKtts workstation dependencies ...
+    where uv >nul 2>&1
+    if !errorlevel! equ 0 (
+        uv pip install --python "%PY_EXE%" -r requirements.txt
+    ) else (
+        "%PY_EXE%" -m pip install --upgrade pip
+        "%PY_EXE%" -m pip install -r requirements.txt
+    )
+    if errorlevel 1 (
+        echo [ERROR] Dependency installation failed.
+        pause
+        exit /b 1
+    )
+) else (
+    echo [2/3] Dependencies OK.
+)
+
+echo [3/3] Starting MKtts backend + UI at %URL% ...
+echo       Opening Chrome... (Press Ctrl+C in this window to stop)
+
+:: Open Chrome slightly delayed so uvicorn is listening
+start "" /b cmd /c "timeout /t 2 /nobreak >nul && (start chrome "%URL%" 2>nul || start "" "%URL%")"
+
+"%PY_EXE%" -m uvicorn mktts.server.app:app --host %HOST% --port %PORT% --log-level info
+endlocal

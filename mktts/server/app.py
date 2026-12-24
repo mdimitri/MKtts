@@ -1,0 +1,389 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import threading
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from ..config import get_paths, load_config, save_config
+from ..dataset.processor import (
+    compute_audio_visuals,
+    export_ljspeech,
+    process_episode,
+    scan_input_directory,
+)
+from ..db import Database
+from ..inference.synthesizer import synthesize_preview
+from ..telemetry import sample_system_telemetry
+from ..training.base import get_git_state
+from ..training.manager import RunManager
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+
+class WebSocketHub:
+    def __init__(self) -> None:
+        self._clients: set[WebSocket] = set()
+        self._loop: asyncio.AbstractEventLoop | None = None
+
+    def bind_loop(self, loop: asyncio.AbstractEventLoop) -> None:
+        self._loop = loop
+
+    async def connect(self, ws: WebSocket) -> None:
+        await ws.accept()
+        self._clients.add(ws)
+
+    def disconnect(self, ws: WebSocket) -> None:
+        self._clients.discard(ws)
+
+    async def broadcast_async(self, data: dict[str, Any]) -> None:
+        dead: list[WebSocket] = []
+        msg = json.dumps(data, ensure_ascii=False)
+        for ws in list(self._clients):
+            try:
+                await ws.send_text(msg)
+            except Exception:
+                dead.append(ws)
+        for ws in dead:
+            self._clients.discard(ws)
+
+    def broadcast_threadsafe(self, data: dict[str, Any]) -> None:
+        if self._loop and self._loop.is_running():
+            asyncio.run_coroutine_threadsafe(self.broadcast_async(data), self._loop)
+
+
+app = FastAPI(title="MKtts Scientific Workstation", version="0.1.0")
+db = Database()
+hub = WebSocketHub()
+run_manager = RunManager(db=db, broadcast_cb=hub.broadcast_threadsafe)
+_processing_jobs: dict[str, dict[str, Any]] = {}
+
+
+class ClipUpdate(BaseModel):
+    text: str | None = None
+    status: str | None = None
+    split: str | None = None
+    speaker: str | None = None
+    reject_reason: str | None = None
+
+
+class StartRunRequest(BaseModel):
+    name: str | None = None
+    architecture: str = "piper"
+    mode: str = "auto"
+    precision: str = "bf16"
+    batch_size: int = 6
+    grad_accum_steps: int = 4
+    learning_rate: float = 0.0002
+    max_epochs: int = 50
+    val_check_interval_epochs: int = 5
+    checkpoint_every_epochs: int = 5
+    seed: int = 42
+    warm_start_checkpoint: str | None = None
+    notes: str = ""
+    tags: str = ""
+
+
+class UpdateRunMeta(BaseModel):
+    name: str | None = None
+    notes: str | None = None
+    tags: str | None = None
+
+
+class SynthesizeRequest(BaseModel):
+    text: str
+    run_id: str | None = None
+    checkpoint_id: str | None = None
+    kind: str = "custom"
+    ref_clip_id: str | None = None
+
+
+@app.on_event("startup")
+async def _on_startup() -> None:
+    loop = asyncio.get_running_loop()
+    hub.bind_loop(loop)
+    # Ensure input/ and other directories exist and discover initial episodes
+    get_paths()
+    scan_input_directory(db, include_legacy_dataset=True)
+
+    async def telemetry_loop() -> None:
+        while True:
+            try:
+                tel = await asyncio.to_thread(sample_system_telemetry)
+                await hub.broadcast_async(
+                    {
+                        "type": "system_telemetry",
+                        "active_run_id": run_manager.active_run_id(),
+                        **tel,
+                    }
+                )
+            except Exception:
+                pass
+            await asyncio.sleep(1.5)
+
+    asyncio.create_task(telemetry_loop())
+
+
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+
+@app.get("/")
+def serve_index() -> FileResponse:
+    return FileResponse(str(STATIC_DIR / "index.html"))
+
+
+@app.websocket("/ws/live")
+async def ws_live(ws: WebSocket) -> None:
+    await hub.connect(ws)
+    try:
+        while True:
+            await ws.receive_text()
+    except WebSocketDisconnect:
+        hub.disconnect(ws)
+    except Exception:
+        hub.disconnect(ws)
+
+
+# ---- System & Config ----
+@app.get("/api/system")
+def api_system() -> dict[str, Any]:
+    cfg = load_config()
+    paths = get_paths(cfg)
+    return {
+        "telemetry": sample_system_telemetry(),
+        "runners": run_manager.runner_status(),
+        "active_run_id": run_manager.active_run_id(),
+        "git": get_git_state(),
+        "paths": {k: str(v) for k, v in paths.items()},
+        "test_sentences_mk": cfg.get("test_sentences_mk", []),
+    }
+
+
+@app.get("/api/config")
+def api_get_config() -> dict[str, Any]:
+    return load_config()
+
+
+@app.put("/api/config")
+def api_save_config(cfg: dict[str, Any]) -> dict[str, Any]:
+    save_config(cfg)
+    return {"saved": True, "config": cfg}
+
+
+# ---- Dataset ----
+@app.post("/api/dataset/scan")
+def api_dataset_scan() -> dict[str, Any]:
+    episodes = scan_input_directory(db, include_legacy_dataset=True)
+    return {"episodes": episodes, "count": len(episodes)}
+
+
+@app.get("/api/dataset/episodes")
+def api_dataset_episodes() -> dict[str, Any]:
+    return {"episodes": db.list_episodes(), "jobs": _processing_jobs}
+
+
+@app.post("/api/dataset/episodes/{episode_id}/process")
+def api_process_episode(episode_id: str) -> dict[str, Any]:
+    if episode_id in _processing_jobs and _processing_jobs[episode_id].get("stage") not in ("done", "error"):
+        return {"status": "already_running", "job": _processing_jobs[episode_id]}
+
+    _processing_jobs[episode_id] = {"episode_id": episode_id, "stage": "queued", "pct": 0, "detail": "Queued..."}
+
+    def _worker() -> None:
+        def _cb(info: dict[str, Any]) -> None:
+            _processing_jobs[episode_id] = info
+            hub.broadcast_threadsafe({"type": "dataset_progress", **info})
+
+        try:
+            res = process_episode(db, episode_id, progress_cb=_cb)
+            _processing_jobs[episode_id] = {"episode_id": episode_id, "stage": "done", "pct": 100, **res}
+            hub.broadcast_threadsafe({"type": "dataset_progress", **_processing_jobs[episode_id]})
+        except Exception as exc:
+            _processing_jobs[episode_id] = {
+                "episode_id": episode_id,
+                "stage": "error",
+                "pct": 0,
+                "detail": str(exc),
+            }
+            hub.broadcast_threadsafe({"type": "dataset_progress", **_processing_jobs[episode_id]})
+
+    threading.Thread(target=_worker, daemon=True).start()
+    return {"status": "started", "episode_id": episode_id}
+
+
+@app.get("/api/dataset/stats")
+def api_dataset_stats() -> dict[str, Any]:
+    return db.dataset_stats()
+
+
+@app.get("/api/dataset/clips")
+def api_list_clips(
+    status: str = "all",
+    split: str = "all",
+    speaker: str = "all",
+    episode_id: str = "all",
+    search: str = "",
+    limit: int = 100,
+    offset: int = 0,
+) -> dict[str, Any]:
+    return db.list_clips(
+        status=status,
+        split=split,
+        speaker=speaker,
+        episode_id=episode_id,
+        search=search or None,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@app.patch("/api/dataset/clips/{clip_id}")
+def api_update_clip(clip_id: str, payload: ClipUpdate) -> dict[str, Any]:
+    updated = db.update_clip(clip_id, payload.model_dump(exclude_none=True))
+    if not updated:
+        raise HTTPException(status_code=404, detail="Clip not found")
+    return updated
+
+
+@app.get("/api/dataset/clips/{clip_id}/audio")
+def api_clip_audio(clip_id: str) -> FileResponse:
+    clip = db.get_clip(clip_id)
+    if not clip or not Path(clip["wav_path"]).exists():
+        raise HTTPException(status_code=404, detail="Clip audio not found")
+    return FileResponse(clip["wav_path"], media_type="audio/wav")
+
+
+@app.get("/api/dataset/clips/{clip_id}/visuals")
+def api_clip_visuals(clip_id: str) -> dict[str, Any]:
+    clip = db.get_clip(clip_id)
+    if not clip or not Path(clip["wav_path"]).exists():
+        raise HTTPException(status_code=404, detail="Clip audio not found")
+    return compute_audio_visuals(Path(clip["wav_path"]))
+
+
+@app.post("/api/dataset/export")
+def api_dataset_export() -> dict[str, Any]:
+    return export_ljspeech(db)
+
+
+# ---- Training Runs ----
+@app.get("/api/runs")
+def api_list_runs() -> dict[str, Any]:
+    return {"runs": db.list_runs(), "active_run_id": run_manager.active_run_id()}
+
+
+@app.post("/api/runs")
+def api_start_run(req: StartRunRequest) -> dict[str, Any]:
+    try:
+        return run_manager.start_run(req.model_dump())
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/runs/{run_id}")
+def api_get_run(run_id: str) -> dict[str, Any]:
+    run = db.get_run(run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="Run not found")
+    return {
+        "run": run,
+        "metrics": db.get_run_metrics(run_id),
+        "telemetry": db.get_run_telemetry(run_id),
+        "checkpoints": db.list_checkpoints(run_id),
+        "previews": db.list_previews(run_id),
+        "logs": run_manager.get_logs(run_id),
+    }
+
+
+@app.patch("/api/runs/{run_id}")
+def api_update_run(run_id: str, payload: UpdateRunMeta) -> dict[str, Any]:
+    updated = db.update_run(run_id, payload.model_dump(exclude_none=True))
+    if not updated:
+        raise HTTPException(status_code=404, detail="Run not found")
+    return updated
+
+
+@app.post("/api/runs/{run_id}/pause")
+def api_pause_run(run_id: str) -> dict[str, Any]:
+    try:
+        return run_manager.pause_run(run_id)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/runs/{run_id}/resume")
+def api_resume_run(run_id: str) -> dict[str, Any]:
+    try:
+        return run_manager.resume_run(run_id)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/runs/{run_id}/stop")
+def api_stop_run(run_id: str) -> dict[str, Any]:
+    try:
+        return run_manager.stop_run(run_id)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/runs/{run_id}/report")
+def api_run_report(run_id: str) -> JSONResponse:
+    run = db.get_run(run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="Run not found")
+    report = {
+        "run": run,
+        "dataset_stats": db.dataset_stats(),
+        "metrics": db.get_run_metrics(run_id),
+        "checkpoints": db.list_checkpoints(run_id),
+        "telemetry_summary": db.get_run_telemetry(run_id, limit=500),
+    }
+    return JSONResponse(
+        content=report,
+        headers={"Content-Disposition": f'attachment; filename="{run_id}_report.json"'},
+    )
+
+
+# ---- Macedonian Quality Tester & Validation Lab ----
+@app.post("/api/tester/synthesize")
+def api_tester_synthesize(req: SynthesizeRequest) -> dict[str, Any]:
+    if not req.text.strip():
+        raise HTTPException(status_code=400, detail="Text cannot be empty")
+    return synthesize_preview(
+        db=db,
+        text=req.text.strip(),
+        run_id=req.run_id,
+        checkpoint_id=req.checkpoint_id,
+        kind=req.kind,
+        ref_clip_id=req.ref_clip_id,
+    )
+
+
+@app.get("/api/tester/previews")
+def api_tester_previews(run_id: str | None = None) -> dict[str, Any]:
+    return {"previews": db.list_previews(run_id=run_id), "checkpoints": db.list_checkpoints(run_id=run_id)}
+
+
+@app.get("/api/tester/previews/{preview_id}/audio")
+def api_preview_audio(preview_id: str) -> FileResponse:
+    previews = {p["id"]: p for p in db.list_previews(limit=500)}
+    p = previews.get(preview_id)
+    if not p or not Path(p["wav_path"]).exists():
+        raise HTTPException(status_code=404, detail="Preview audio not found")
+    return FileResponse(p["wav_path"], media_type="audio/wav")
+
+
+@app.get("/api/tester/previews/{preview_id}/visuals")
+def api_preview_visuals(preview_id: str) -> dict[str, Any]:
+    previews = {p["id"]: p for p in db.list_previews(limit=500)}
+    p = previews.get(preview_id)
+    if not p or not Path(p["wav_path"]).exists():
+        raise HTTPException(status_code=404, detail="Preview audio not found")
+    return compute_audio_visuals(Path(p["wav_path"]))

@@ -9,6 +9,19 @@ env/
 *.egg-info/
 
 # Large audio, video & raw caption dumps
+input/*.m4a
+input/*.mp3
+input/*.wav
+input/*.flac
+input/*.ogg
+input/*.opus
+input/*.mp4
+input/*.mkv
+input/*.webm
+input/*.srt
+input/*.vtt
+input/*.json3
+input/*.ttml
 dataset/*.m4a
 dataset/*.mp3
 dataset/*.wav
@@ -23,7 +36,7 @@ dataset/*.vtt
 dataset/*.json3
 dataset/*.ttml
 
-# Processed datasets, checkpoints & training outputs
+# Processed datasets, SQLite DB, checkpoints & training outputs
 data/
 processed/
 wavs/
@@ -32,6 +45,9 @@ checkpoints/
 lightning_logs/
 runs/
 outputs/
+*.db
+*.db-wal
+*.db-shm
 *.ckpt
 *.pt
 *.pth

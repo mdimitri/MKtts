@@ -2,11 +2,15 @@ project:
   name: MKtts
   language: mk
   script: cyrillic
+  host: 127.0.0.1
+  port: 8765
 
 paths:
-  raw_dataset_dir: dataset
+  input_dir: input
+  legacy_dataset_dir: dataset
   processed_dir: processed
   runs_dir: runs
+  db_path: mktts.db
 
 audio:
   sample_rate: 22050
@@ -17,15 +21,30 @@ audio:
   pad_silence_sec: 0.15
 
 cleaning:
-  diarization: true          # Set false for solo-host podcasts
-  denoise: false             # Enable lightly (e.g. DeepFilterNet) only if noisy
-  min_chars_per_sec: 6.0     # Filter out abnormally slow/mismatched clips
-  max_chars_per_sec: 24.0    # Filter out sped-up/mismatched clips
+  diarization: true
+  denoise: false
+  min_chars_per_sec: 5.0
+  max_chars_per_sec: 26.0
+  val_split_ratio: 0.05
+  min_val_clips: 10
 
 training:
-  target_architecture: piper # piper | matcha
+  target_architecture: piper
   vram_gb: 8
-  precision: fp16            # fp16 | bf16
+  precision: bf16
   batch_size: 6
   grad_accum_steps: 4
+  learning_rate: 0.0002
+  max_epochs: 200
+  val_check_interval_epochs: 5
+  checkpoint_every_epochs: 5
   max_audio_sec: 10.0
+  seed: 42
+
+test_sentences_mk:
+  - "Добродојдовте во македонската лабораторија за синтеза на говор."
+  - "Ќе одиме кај Ѓорѓи да купиме свеж леб, сирење и црвени јаболка."
+  - "Дали твојата потреба е да бидеш виден, слушен и уважен во разговорот?"
+  - "Ѕвездите на небото сјаат посилно кога ноќта е тивка и ведра."
+  - "Љубовта, трпението и разбирањето градат стабилни партнерски односи."
+  - "Во џебот имам клуч, бележник и мала фотографија од Охридското Езеро."

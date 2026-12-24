@@ -1,0 +1,717 @@
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const state = {
+    selectedClipId: null,
+    selectedRunId: null,
+    activeRunId: null,
+    runs: [],
+    compareIds: new Set(),
+    charts: {},
+  };
+
+  // ---- Utilities ----
+  function toast(msg, ms = 3200) {
+    const el = $("toast");
+    el.textContent = msg;
+    el.classList.remove("hidden");
+    clearTimeout(el._t);
+    el._t = setTimeout(() => el.classList.add("hidden"), ms);
+  }
+
+  function fmtTime(sec) {
+    if (sec === null || sec === undefined || Number.isNaN(Number(sec))) return "—";
+    const s = Math.max(0, Math.round(Number(sec)));
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const r = s % 60;
+    return h > 0 ? `${h}h ${m}m ${r}s` : m > 0 ? `${m}m ${r}s` : `${r}s`;
+  }
+
+  async function api(url, opts = {}) {
+    const res = await fetch(url, {
+      headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
+      ...opts,
+    });
+    if (!res.ok) {
+      let detail = `${res.status} ${res.statusText}`;
+      try {
+        const err = await res.json();
+        detail = err.detail || detail;
+      } catch {}
+      throw new Error(detail);
+    }
+    return res.json();
+  }
+
+  // ---- Tabs ----
+  document.querySelectorAll(".tab-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
+      document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
+      btn.classList.add("active");
+      $("tab-" + btn.dataset.tab).classList.add("active");
+      if (btn.dataset.tab === "compare") refreshCompare();
+      if (btn.dataset.tab === "tester") refreshPreviews();
+    });
+  });
+
+  // ---- Canvas Audio Visuals (Waveform + Magma Spectrogram) ----
+  function drawWaveform(canvas, mins, maxs) {
+    const ctx = canvas.getContext("2d");
+    const w = canvas.width;
+    const h = canvas.height;
+    ctx.clearRect(0, 0, w, h);
+    ctx.fillStyle = "#070b13";
+    ctx.fillRect(0, 0, w, h);
+    if (!mins || !mins.length) return;
+    const mid = h / 2;
+    ctx.strokeStyle = "#1e293b";
+    ctx.beginPath();
+    ctx.moveTo(0, mid);
+    ctx.lineTo(w, mid);
+    ctx.stroke();
+
+    ctx.strokeStyle = "#38bdf8";
+    ctx.lineWidth = 1.2;
+    const n = mins.length;
+    for (let i = 0; i < n; i++) {
+      const x = (i / n) * w;
+      const y1 = mid - maxs[i] * (mid - 4);
+      const y2 = mid - mins[i] * (mid - 4);
+      ctx.beginPath();
+      ctx.moveTo(x, y1);
+      ctx.lineTo(x, y2);
+      ctx.stroke();
+    }
+  }
+
+  function magmaColor(v) {
+    // 0..255 -> deep navy -> purple -> orange -> yellow
+    const t = v / 255;
+    const r = Math.min(255, Math.round(255 * Math.pow(t, 0.75)));
+    const g = Math.min(255, Math.round(255 * Math.pow(Math.max(0, t - 0.25) / 0.75, 1.4)));
+    const b = Math.min(255, Math.round(220 * Math.sin(Math.PI * t)));
+    return `rgb(${r},${g},${b})`;
+  }
+
+  function drawSpectrogram(canvas, matrix) {
+    const ctx = canvas.getContext("2d");
+    const w = canvas.width;
+    const h = canvas.height;
+    ctx.clearRect(0, 0, w, h);
+    if (!matrix || !matrix.length || !matrix[0].length) return;
+    const rows = matrix.length;
+    const cols = matrix[0].length;
+    const cw = w / cols;
+    const ch = h / rows;
+    for (let r = 0; r < rows; r++) {
+      const y = h - (r + 1) * ch;
+      for (let c = 0; c < cols; c++) {
+        ctx.fillStyle = magmaColor(matrix[r][c]);
+        ctx.fillRect(c * cw, y, Math.ceil(cw), Math.ceil(ch));
+      }
+    }
+  }
+
+  // ---- Charts Helper ----
+  function makeOrUpdateChart(key, canvasId, config) {
+    if (typeof Chart === "undefined") return;
+    if (state.charts[key]) {
+      state.charts[key].data = config.data;
+      if (config.options) state.charts[key].options = config.options;
+      state.charts[key].update("none");
+      return;
+    }
+    const ctx = $(canvasId).getContext("2d");
+    state.charts[key] = new Chart(ctx, config);
+  }
+
+  function makeHistogram(values, bins = 14) {
+    if (!values || !values.length) return { labels: [], counts: [] };
+    const min = Math.min(...values);
+    const max = Math.max(...values);
+    const span = max - min || 1;
+    const step = span / bins;
+    const counts = new Array(bins).fill(0);
+    values.forEach((v) => {
+      const idx = Math.min(bins - 1, Math.floor((v - min) / step));
+      counts[idx]++;
+    });
+    const labels = counts.map((_, i) => (min + i * step).toFixed(1));
+    return { labels, counts };
+  }
+
+  // ---- Top Telemetry ----
+  function updateTelemetryUI(t) {
+    if (!t) return;
+    $("tel-gpu").textContent = t.gpu_available ? `${t.gpu_util}%` : "N/A";
+    $("tel-gpu-name").textContent = t.gpu_name || "No NVIDIA GPU";
+    const used = Math.round(t.gpu_mem_used_mb || 0);
+    const total = Math.round(t.gpu_mem_total_mb || 0);
+    $("tel-vram").textContent = total ? `${used} / ${total} MB` : "—";
+    $("tel-vram-bar").style.width = total ? `${Math.min(100, (used / total) * 100)}%` : "0%";
+    $("tel-temp").textContent = t.gpu_available ? `${t.gpu_temp_c}°C` : "—";
+    $("tel-pwr").textContent = t.gpu_available ? `${t.gpu_power_w} W` : "—";
+    $("tel-cpu").textContent = `${t.cpu_util ?? "—"}%`;
+    $("tel-ram").textContent = `RAM ${t.ram_used_gb ?? "—"}/${t.ram_total_gb ?? "—"} GB`;
+    if (t.active_run_id !== undefined) {
+      state.activeRunId = t.active_run_id;
+      $("tel-run-status").textContent = t.active_run_id ? "Running" : "Idle";
+      $("tel-run-time").textContent = t.active_run_id || "Ready";
+    }
+  }
+
+  // ---- Dataset Tab ----
+  async function refreshDataset() {
+    const [epData, stats] = await Promise.all([
+      api("/api/dataset/episodes"),
+      api("/api/dataset/stats"),
+    ]);
+
+    // Stats cards
+    $("st-approved-hrs").textContent = `${((stats.approved_sec || 0) / 3600).toFixed(2)} h`;
+    $("st-approved-cnt").textContent = `${stats.approved_clips || 0} approved / ${stats.total_clips || 0} total`;
+    $("st-split").textContent = `${stats.train_clips || 0} / ${stats.val_clips || 0}`;
+    $("st-val-sec").textContent = `Held-out Val: ${fmtTime(stats.val_sec || 0)}`;
+    $("st-avg-dur").textContent = `${(stats.avg_dur || 0).toFixed(2)} s`;
+    $("st-rejected-cnt").textContent = `${stats.rejected_clips || 0} auto/manual rejected`;
+    $("st-avg-cps").textContent = `${(stats.avg_cps || 0).toFixed(1)} ch/s`;
+
+    // Histograms
+    const durH = makeHistogram(stats.durations || [], 12);
+    makeOrUpdateChart("durHist", "chart-dur-hist", {
+      type: "bar",
+      data: { labels: durH.labels, datasets: [{ label: "Clip Duration (s)", data: durH.counts, backgroundColor: "#38bdf8" }] },
+      options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { labels: { color: "#cbd5e1" } } }, scales: { x: { ticks: { color: "#8fa3bf" } }, y: { ticks: { color: "#8fa3bf" } } } },
+    });
+    const cpsH = makeHistogram(stats.chars_per_sec || [], 12);
+    makeOrUpdateChart("cpsHist", "chart-cps-hist", {
+      type: "bar",
+      data: { labels: cpsH.labels, datasets: [{ label: "Speaking Rate (chars/sec)", data: cpsH.counts, backgroundColor: "#818cf8" }] },
+      options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { labels: { color: "#cbd5e1" } } }, scales: { x: { ticks: { color: "#8fa3bf" } }, y: { ticks: { color: "#8fa3bf" } } } },
+    });
+
+    // Episodes table
+    const tbody = $("episodes-tbody");
+    tbody.innerHTML = "";
+    if (!epData.episodes.length) {
+      tbody.innerHTML = `<tr><td colspan="6" class="muted">No podcast files found yet. Drop audio (.m4a/.mp3/.wav) + captions (.mk.srt/.json3) into D:\\MKtts\\input\\ and click Scan.</td></tr>`;
+    } else {
+      epData.episodes.forEach((ep) => {
+        const tr = document.createElement("tr");
+        const capBadge = ep.caption_format ? `<span class="pill ok">${ep.caption_format}</span>` : `<span class="pill err">missing</span>`;
+        tr.innerHTML = `
+          <td title="${ep.audio_path}">${ep.filename}</td>
+          <td>${capBadge}</td>
+          <td>${ep.duration_sec ? fmtTime(ep.duration_sec) : "—"}</td>
+          <td>${ep.clip_count || 0}</td>
+          <td><span class="pill ${ep.status}">${ep.status}</span></td>
+          <td><button class="btn sm primary" data-proc="${ep.id}" ${ep.caption_path ? "" : "disabled"}>Process</button></td>
+        `;
+        tbody.appendChild(tr);
+      });
+      tbody.querySelectorAll("[data-proc]").forEach((btn) => {
+        btn.addEventListener("click", async (e) => {
+          e.stopPropagation();
+          try {
+            await api(`/api/dataset/episodes/${btn.dataset.proc}/process`, { method: "POST" });
+            toast("Started podcast slicing & cleaning...");
+          } catch (err) {
+            toast(`Error: ${err.message}`);
+          }
+        });
+      });
+    }
+
+    await refreshClips();
+  }
+
+  async function refreshClips() {
+    const q = new URLSearchParams({
+      status: $("flt-status").value,
+      split: $("flt-split").value,
+      search: $("flt-search").value.trim(),
+      limit: "150",
+    });
+    const data = await api(`/api/dataset/clips?${q.toString()}`);
+    const tbody = $("clips-tbody");
+    tbody.innerHTML = "";
+    if (!data.items.length) {
+      tbody.innerHTML = `<tr><td colspan="7" class="muted">No clips match this filter. Process an episode above first.</td></tr>`;
+      return;
+    }
+    data.items.forEach((c) => {
+      const tr = document.createElement("tr");
+      if (c.id === state.selectedClipId) tr.classList.add("selected");
+      tr.innerHTML = `
+        <td><code>${c.id}</code></td>
+        <td>${c.duration_sec.toFixed(2)}s</td>
+        <td>${c.chars_per_sec}</td>
+        <td>${c.rms_db}</td>
+        <td><span class="pill ${c.split}">${c.split}</span></td>
+        <td><span class="pill ${c.status}">${c.status}</span></td>
+        <td>${c.text.slice(0, 85)}${c.text.length > 85 ? "…" : ""}</td>
+      `;
+      tr.addEventListener("click", () => selectClip(c, tr));
+      tbody.appendChild(tr);
+    });
+  }
+
+  async function selectClip(clip, trEl) {
+    state.selectedClipId = clip.id;
+    document.querySelectorAll("#clips-tbody tr").forEach((r) => r.classList.remove("selected"));
+    if (trEl) trEl.classList.add("selected");
+    $("clip-edit-text").value = clip.text;
+    $("clip-edit-split").value = clip.split;
+    $("clip-meta-line").textContent =
+      `ID: ${clip.id} | ${clip.start_sec}s–${clip.end_sec}s (${clip.duration_sec}s) | ${clip.chars_per_sec} ch/s | SNR≈${clip.snr_est_db} dB` +
+      (clip.reject_reason ? ` | Flags: ${clip.reject_reason}` : "");
+    const audio = $("clip-audio");
+    audio.src = `/api/dataset/clips/${clip.id}/audio?t=${Date.now()}`;
+    try {
+      const viz = await api(`/api/dataset/clips/${clip.id}/visuals`);
+      drawWaveform($("clip-wave"), viz.waveform_min, viz.waveform_max);
+      drawSpectrogram($("clip-spec"), viz.spectrogram);
+    } catch {}
+  }
+
+  async function saveClipDecision(status) {
+    if (!state.selectedClipId) return toast("Select a clip first.");
+    try {
+      await api(`/api/dataset/clips/${state.selectedClipId}`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          text: $("clip-edit-text").value.trim(),
+          split: $("clip-edit-split").value,
+          status,
+          reject_reason: status === "approved" ? "" : "manual_reject",
+        }),
+      });
+      toast(`Clip ${state.selectedClipId} marked ${status}.`);
+      await refreshDataset();
+    } catch (err) {
+      toast(`Error: ${err.message}`);
+    }
+  }
+
+  $("btn-scan-input").addEventListener("click", async () => {
+    const res = await api("/api/dataset/scan", { method: "POST" });
+    toast(`Scanned input/: found ${res.count} episode(s).`);
+    await refreshDataset();
+  });
+  $("btn-export-lj").addEventListener("click", async () => {
+    const res = await api("/api/dataset/export", { method: "POST" });
+    toast(`Exported LJSpeech: ${res.train_clips} train + ${res.val_clips} val clips.`);
+  });
+  $("btn-refresh-clips").addEventListener("click", refreshClips);
+  $("btn-clip-approve").addEventListener("click", () => saveClipDecision("approved"));
+  $("btn-clip-reject").addEventListener("click", () => saveClipDecision("rejected"));
+
+  // ---- Training Tab ----
+  async function refreshRunsList(selectId = null) {
+    const data = await api("/api/runs");
+    state.runs = data.runs;
+    state.activeRunId = data.active_run_id;
+    const sel = $("sel-run-view");
+    sel.innerHTML = "";
+    if (!state.runs.length) {
+      sel.innerHTML = `<option value="">No runs yet</option>`;
+      return;
+    }
+    state.runs.forEach((r) => {
+      const opt = document.createElement("option");
+      opt.value = r.id;
+      opt.textContent = `${r.name} [${r.status}] (${r.architecture}/${r.mode})`;
+      sel.appendChild(opt);
+    });
+    const target = selectId || state.selectedRunId || state.activeRunId || state.runs[0].id;
+    state.selectedRunId = target;
+    sel.value = target;
+    await loadRunDetails(target);
+  }
+
+  async function loadRunDetails(runId) {
+    if (!runId) return;
+    const data = await api(`/api/runs/${runId}`);
+    const r = data.run;
+    $("rc-status").innerHTML = `<span class="pill ${r.status}">${r.status}</span>`;
+    $("rc-progress").textContent = `Ep ${r.current_epoch}/${r.max_epochs} · Step ${r.current_step}`;
+    $("rc-best-val").textContent = r.best_val_loss !== null && r.best_val_loss !== undefined ? Number(r.best_val_loss).toFixed(4) : "—";
+    $("rc-time").textContent = `${fmtTime(r.elapsed_sec)} / ETA ${fmtTime(r.eta_sec)}`;
+    $("rc-git").textContent = `${r.git_commit || "—"}${r.git_dirty ? "*" : ""}`;
+    $("rc-arch").textContent = `${r.architecture} (${r.mode})`;
+    $("btn-run-report").href = `/api/runs/${runId}/report`;
+
+    const logEl = $("run-logs");
+    logEl.textContent = (data.logs || []).join("\n");
+    logEl.scrollTop = logEl.scrollHeight;
+
+    renderRunCharts(data.metrics || [], data.telemetry || []);
+  }
+
+  function renderRunCharts(metrics, telemetry) {
+    const trainM = metrics.filter((m) => m.split === "train");
+    const valM = metrics.filter((m) => m.split === "val");
+
+    makeOrUpdateChart("losses", "chart-losses", {
+      type: "line",
+      data: {
+        labels: trainM.map((m) => `s${m.step}`),
+        datasets: [
+          { label: "Train Total", data: trainM.map((m) => m.loss_total), borderColor: "#38bdf8", tension: 0.25, pointRadius: 0 },
+          { label: "Train Mel", data: trainM.map((m) => m.loss_mel), borderColor: "#818cf8", tension: 0.25, pointRadius: 0 },
+          { label: "Train Dur", data: trainM.map((m) => m.loss_dur), borderColor: "#a78bfa", tension: 0.25, pointRadius: 0 },
+          { label: "Train KL", data: trainM.map((m) => m.loss_kl), borderColor: "#34d399", tension: 0.25, pointRadius: 0 },
+          {
+            label: "Val Total",
+            data: trainM.map((tm) => {
+              const hit = valM.find((v) => v.step === tm.step);
+              return hit ? hit.loss_total : null;
+            }),
+            borderColor: "#f59e0b",
+            backgroundColor: "#f59e0b",
+            spanGaps: true,
+            pointRadius: 4,
+          },
+        ],
+      },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        plugins: { legend: { labels: { color: "#cbd5e1" } } },
+        scales: { x: { ticks: { color: "#8fa3bf" } }, y: { ticks: { color: "#8fa3bf" } } },
+      },
+    });
+
+    makeOrUpdateChart("quality", "chart-quality", {
+      type: "line",
+      data: {
+        labels: valM.map((m) => `ep${m.epoch}`),
+        datasets: [
+          { label: "Held-Out MCD (dB ↓)", data: valM.map((m) => m.mcd_db), borderColor: "#f43f5e", yAxisID: "y", tension: 0.2 },
+          { label: "Real-Time Factor (RTF ↓)", data: valM.map((m) => m.rtf), borderColor: "#22c55e", yAxisID: "y1", tension: 0.2 },
+        ],
+      },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        plugins: { legend: { labels: { color: "#cbd5e1" } } },
+        scales: {
+          x: { ticks: { color: "#8fa3bf" } },
+          y: { position: "left", ticks: { color: "#f43f5e" } },
+          y1: { position: "right", grid: { drawOnChartArea: false }, ticks: { color: "#22c55e" } },
+        },
+      },
+    });
+
+    makeOrUpdateChart("telemetry", "chart-telemetry", {
+      type: "line",
+      data: {
+        labels: telemetry.map((t) => new Date(t.ts * 1000).toLocaleTimeString()),
+        datasets: [
+          { label: "GPU %", data: telemetry.map((t) => t.gpu_util), borderColor: "#38bdf8", tension: 0.2, pointRadius: 0 },
+          { label: "CPU %", data: telemetry.map((t) => t.cpu_util), borderColor: "#a78bfa", tension: 0.2, pointRadius: 0 },
+          { label: "GPU Temp °C", data: telemetry.map((t) => t.gpu_temp_c), borderColor: "#f59e0b", tension: 0.2, pointRadius: 0 },
+          { label: "VRAM (GB x10)", data: telemetry.map((t) => Number(((t.gpu_mem_used_mb || 0) / 102.4).toFixed(1))), borderColor: "#22c55e", tension: 0.2, pointRadius: 0 },
+        ],
+      },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        plugins: { legend: { labels: { color: "#cbd5e1" } } },
+        scales: { x: { ticks: { color: "#8fa3bf" } }, y: { min: 0, max: 100, ticks: { color: "#8fa3bf" } } },
+      },
+    });
+  }
+
+  $("sel-run-view").addEventListener("change", (e) => {
+    state.selectedRunId = e.target.value;
+    loadRunDetails(state.selectedRunId);
+  });
+
+  $("run-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      const payload = {
+        name: $("run-name").value.trim() || undefined,
+        architecture: $("run-arch").value,
+        mode: $("run-mode").value,
+        precision: $("run-precision").value,
+        batch_size: Number($("run-batch").value),
+        grad_accum_steps: Number($("run-accum").value),
+        learning_rate: Number($("run-lr").value),
+        max_epochs: Number($("run-epochs").value),
+        val_check_interval_epochs: Number($("run-val-int").value),
+        checkpoint_every_epochs: Number($("run-val-int").value),
+        seed: Number($("run-seed").value),
+        warm_start_checkpoint: $("run-warm").value.trim() || null,
+        notes: $("run-notes").value.trim(),
+      };
+      const run = await api("/api/runs", { method: "POST", body: JSON.stringify(payload) });
+      toast(`Started run ${run.name}`);
+      await refreshRunsList(run.id);
+    } catch (err) {
+      toast(`Start failed: ${err.message}`);
+    }
+  });
+
+  $("btn-run-pause").addEventListener("click", async () => {
+    if (!state.selectedRunId) return;
+    try {
+      await api(`/api/runs/${state.selectedRunId}/pause`, { method: "POST" });
+      toast("Pausing run & saving checkpoint...");
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+
+  $("btn-run-resume").addEventListener("click", async () => {
+    if (!state.selectedRunId) return;
+    try {
+      await api(`/api/runs/${state.selectedRunId}/resume`, { method: "POST" });
+      toast("Resumed run from latest checkpoint.");
+      await loadRunDetails(state.selectedRunId);
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+
+  $("btn-run-stop").addEventListener("click", async () => {
+    if (!state.selectedRunId) return;
+    try {
+      await api(`/api/runs/${state.selectedRunId}/stop`, { method: "POST" });
+      toast("Stopped run.");
+      await loadRunDetails(state.selectedRunId);
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+
+  // ---- Macedonian Quality Tester Tab ----
+  async function refreshPreviews() {
+    const data = await api("/api/tester/previews");
+    const ckptSel = $("tester-ckpt");
+    const prevVal = ckptSel.value;
+    ckptSel.innerHTML = `<option value="">Ad-hoc / Latest Calibration</option>`;
+    (data.checkpoints || []).forEach((c) => {
+      const opt = document.createElement("option");
+      opt.value = `${c.run_id}|${c.id}`;
+      opt.textContent = `${c.id} (ep ${c.epoch}${c.is_best ? " ★BEST" : ""}${c.mcd_db ? ` · MCD ${c.mcd_db}dB` : ""})`;
+      ckptSel.appendChild(opt);
+    });
+    if (prevVal) ckptSel.value = prevVal;
+
+    const tbody = $("previews-tbody");
+    tbody.innerHTML = "";
+    (data.previews || []).forEach((p) => {
+      const tr = document.createElement("tr");
+      tr.innerHTML = `
+        <td><span class="pill info">${p.kind}</span></td>
+        <td><code>${p.checkpoint_id || "ad-hoc"}</code></td>
+        <td>${p.rtf ?? "—"}</td>
+        <td>${p.mcd_db ?? "—"}</td>
+        <td>${p.text.slice(0, 58)}${p.text.length > 58 ? "…" : ""}</td>
+        <td><button class="btn sm" data-play="${p.id}">Play</button></td>
+      `;
+      tbody.appendChild(tr);
+    });
+    tbody.querySelectorAll("[data-play]").forEach((btn) => {
+      btn.addEventListener("click", () => playPreview(btn.dataset.play, data.previews));
+    });
+  }
+
+  async function playPreview(previewId, list) {
+    const p = (list || []).find((x) => x.id === previewId);
+    $("tester-audio").src = `/api/tester/previews/${previewId}/audio?t=${Date.now()}`;
+    $("tester-audio").play().catch(() => {});
+    if (p) {
+      $("tester-metrics").textContent = `RTF: ${p.rtf} | Duration: ${p.duration_sec}s | MCD: ${p.mcd_db ?? "—"} dB`;
+    }
+    try {
+      const viz = await api(`/api/tester/previews/${previewId}/visuals`);
+      drawWaveform($("tester-wave"), viz.waveform_min, viz.waveform_max);
+      drawSpectrogram($("tester-spec"), viz.spectrogram);
+    } catch {}
+  }
+
+  $("btn-synthesize").addEventListener("click", async () => {
+    const text = $("tester-text").value.trim();
+    if (!text) return toast("Enter Macedonian text first.");
+    const [runId, ckptId] = ($("tester-ckpt").value || "|").split("|");
+    try {
+      const p = await api("/api/tester/synthesize", {
+        method: "POST",
+        body: JSON.stringify({
+          text,
+          run_id: runId || null,
+          checkpoint_id: ckptId || null,
+          kind: "custom",
+        }),
+      });
+      await refreshPreviews();
+      await playPreview(p.id, [p]);
+      toast(`Synthesized in RTF=${p.rtf}`);
+    } catch (err) {
+      toast(`Error: ${err.message}`);
+    }
+  });
+
+  $("btn-val-batch").addEventListener("click", async () => {
+    const clips = await api("/api/dataset/clips?status=approved&split=val&limit=1");
+    if (!clips.items.length) {
+      return toast("No held-out val clips yet. Process an episode first.");
+    }
+    const c = clips.items[0];
+    $("tester-text").value = c.text;
+    const [runId, ckptId] = ($("tester-ckpt").value || "|").split("|");
+    const p = await api("/api/tester/synthesize", {
+      method: "POST",
+      body: JSON.stringify({
+        text: c.text,
+        run_id: runId || null,
+        checkpoint_id: ckptId || null,
+        kind: "held_out_val",
+        ref_clip_id: c.id,
+      }),
+    });
+    await refreshPreviews();
+    await playPreview(p.id, [p]);
+    toast(`Synthesized held-out clip ${c.id}`);
+  });
+
+  // ---- Experiment Compare Tab ----
+  async function refreshCompare() {
+    const data = await api("/api/runs");
+    const tbody = $("compare-tbody");
+    tbody.innerHTML = "";
+    data.runs.forEach((r) => {
+      if (state.compareIds.size < 3) state.compareIds.add(r.id);
+      const tr = document.createElement("tr");
+      tr.innerHTML = `
+        <td><input type="checkbox" data-cmp="${r.id}" ${state.compareIds.has(r.id) ? "checked" : ""} /></td>
+        <td><strong>${r.name}</strong></td>
+        <td>${r.architecture} / ${r.mode}</td>
+        <td><span class="pill ${r.status}">${r.status}</span></td>
+        <td>${r.current_epoch}/${r.max_epochs}</td>
+        <td>${r.best_val_loss !== null && r.best_val_loss !== undefined ? Number(r.best_val_loss).toFixed(4) : "—"}</td>
+        <td>${fmtTime(r.elapsed_sec)}</td>
+        <td><code>${r.git_commit || "—"}</code></td>
+        <td>${r.notes || ""}</td>
+      `;
+      tbody.appendChild(tr);
+    });
+    tbody.querySelectorAll("[data-cmp]").forEach((cb) => {
+      cb.addEventListener("change", () => {
+        if (cb.checked) state.compareIds.add(cb.dataset.cmp);
+        else state.compareIds.delete(cb.dataset.cmp);
+        renderCompareChart();
+      });
+    });
+    await renderCompareChart();
+  }
+
+  async function renderCompareChart() {
+    const palette = ["#38bdf8", "#f59e0b", "#22c55e", "#f43f5e", "#a78bfa", "#ec4899"];
+    const datasets = [];
+    let maxEpochs = 0;
+    let idx = 0;
+    for (const runId of state.compareIds) {
+      try {
+        const d = await api(`/api/runs/${runId}`);
+        const vals = (d.metrics || []).filter((m) => m.split === "val");
+        if (!vals.length) continue;
+        maxEpochs = Math.max(maxEpochs, ...vals.map((v) => v.epoch));
+        datasets.push({
+          label: d.run.name,
+          data: vals.map((v) => ({ x: v.epoch, y: v.loss_total })),
+          borderColor: palette[idx % palette.length],
+          tension: 0.2,
+        });
+        idx++;
+      } catch {}
+    }
+    makeOrUpdateChart("compare", "chart-compare", {
+      type: "line",
+      data: { datasets },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        parsing: false,
+        plugins: { legend: { labels: { color: "#cbd5e1" } } },
+        scales: {
+          x: { type: "linear", title: { display: true, text: "Epoch", color: "#8fa3bf" }, ticks: { color: "#8fa3bf" } },
+          y: { title: { display: true, text: "Val Loss", color: "#8fa3bf" }, ticks: { color: "#8fa3bf" } },
+        },
+      },
+    });
+  }
+  $("btn-refresh-compare").addEventListener("click", refreshCompare);
+
+  // ---- WebSocket Live Stream ----
+  function connectWS() {
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    const ws = new WebSocket(`${proto}//${location.host}/ws/live`);
+    let refreshThrottle = 0;
+
+    ws.onmessage = (ev) => {
+      const msg = JSON.parse(ev.data);
+      if (msg.type === "system_telemetry") {
+        updateTelemetryUI(msg);
+      } else if (msg.type === "dataset_progress") {
+        const banner = $("dataset-progress");
+        banner.classList.remove("hidden");
+        banner.textContent = `[${msg.stage.toUpperCase()} ${Math.round(msg.pct || 0)}%] ${msg.detail || ""}`;
+        if (msg.stage === "done" || msg.stage === "error") {
+          refreshDataset();
+          setTimeout(() => banner.classList.add("hidden"), 5000);
+        }
+      } else if (msg.type === "run_log" && msg.run_id === state.selectedRunId) {
+        const logEl = $("run-logs");
+        logEl.textContent += (logEl.textContent ? "\n" : "") + msg.line;
+        logEl.scrollTop = logEl.scrollHeight;
+      } else if (msg.type === "run_metric" || msg.type === "run_status") {
+        const now = Date.now();
+        if (msg.run_id === state.selectedRunId && (msg.type === "run_status" || now - refreshThrottle > 1200)) {
+          refreshThrottle = now;
+          loadRunDetails(state.selectedRunId);
+        }
+        if (msg.type === "run_status") {
+          refreshRunsList(state.selectedRunId);
+          refreshPreviews();
+        }
+      }
+    };
+    ws.onclose = () => setTimeout(connectWS, 2000);
+  }
+
+  // ---- Boot ----
+  async function init() {
+    const sys = await api("/api/system");
+    updateTelemetryUI({ ...sys.telemetry, active_run_id: sys.active_run_id });
+    $("git-badge").textContent = `git: ${sys.git.git_commit}${sys.git.git_dirty ? "*" : ""}`;
+    const piperInfo = sys.runners?.piper;
+    $("runner-env-badge").textContent = piperInfo?.ready
+      ? "GPU Trainer Ready (CUDA)"
+      : "Calibration Ready · Install PyTorch/Piper for GPU Train";
+
+    const presetSel = $("tester-presets");
+    presetSel.innerHTML = "";
+    (sys.test_sentences_mk || []).forEach((s) => {
+      const opt = document.createElement("option");
+      opt.value = s;
+      opt.textContent = s;
+      presetSel.appendChild(opt);
+    });
+    if (sys.test_sentences_mk?.length) {
+      $("tester-text").value = sys.test_sentences_mk[0];
+    }
+    presetSel.addEventListener("change", () => {
+      $("tester-text").value = presetSel.value;
+    });
+
+    await Promise.all([refreshDataset(), refreshRunsList(), refreshPreviews()]);
+    connectWS();
+  }
+
+  init().catch((err) => toast(`Init error: ${err.message}`, 6000));
+})();

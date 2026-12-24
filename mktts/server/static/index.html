@@ -1,0 +1,313 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MKtts — Macedonian TTS Scientific Workstation</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
+</head>
+<body>
+  <!-- Persistent Hardware & Experiment Telemetry Header -->
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-badge">MK</span>
+      <div>
+        <h1>MKtts Lab</h1>
+        <span class="subtitle" id="git-badge">git: —</span>
+      </div>
+    </div>
+
+    <div class="telemetry-strip">
+      <div class="tel-pill">
+        <span class="tel-label">GPU</span>
+        <span class="tel-val" id="tel-gpu">—%</span>
+        <span class="tel-sub" id="tel-gpu-name">Detecting...</span>
+      </div>
+      <div class="tel-pill">
+        <span class="tel-label">VRAM</span>
+        <span class="tel-val" id="tel-vram">— / — MB</span>
+        <div class="mini-bar"><div id="tel-vram-bar" class="mini-fill"></div></div>
+      </div>
+      <div class="tel-pill">
+        <span class="tel-label">TEMP / PWR</span>
+        <span class="tel-val" id="tel-temp">—°C</span>
+        <span class="tel-sub" id="tel-pwr">— W</span>
+      </div>
+      <div class="tel-pill">
+        <span class="tel-label">CPU</span>
+        <span class="tel-val" id="tel-cpu">—%</span>
+        <span class="tel-sub" id="tel-ram">RAM —</span>
+      </div>
+      <div class="tel-pill active-run-pill">
+        <span class="tel-label">ACTIVE RUN</span>
+        <span class="tel-val" id="tel-run-status">Idle</span>
+        <span class="tel-sub" id="tel-run-time">—</span>
+      </div>
+    </div>
+  </header>
+
+  <!-- Main Navigation Tabs -->
+  <nav class="tabs">
+    <button class="tab-btn active" data-tab="dataset">1. Dataset & Curation</button>
+    <button class="tab-btn" data-tab="training">2. Training & Telemetry</button>
+    <button class="tab-btn" data-tab="tester">3. MK Quality & Validation Lab</button>
+    <button class="tab-btn" data-tab="compare">4. Experiment Compare</button>
+  </nav>
+
+  <main class="container">
+    <!-- ==================== TAB 1: DATASET ==================== -->
+    <section id="tab-dataset" class="tab-panel active">
+      <div class="grid-4">
+        <div class="stat-card"><span class="stat-k">Approved Audio</span><strong id="st-approved-hrs">0.00 h</strong><small id="st-approved-cnt">0 clips</small></div>
+        <div class="stat-card"><span class="stat-k">Train / Val Split</span><strong id="st-split">0 / 0</strong><small id="st-val-sec">Val: 0s</small></div>
+        <div class="stat-card"><span class="stat-k">Avg Clip Duration</span><strong id="st-avg-dur">0.0 s</strong><small id="st-rejected-cnt">0 rejected</small></div>
+        <div class="stat-card"><span class="stat-k">Avg Speaking Rate</span><strong id="st-avg-cps">0.0 ch/s</strong><small>Target: 8–20 ch/s</small></div>
+      </div>
+
+      <div class="grid-2-wide">
+        <div class="card">
+          <div class="card-head">
+            <h2>Input Podcasts (<code>D:\MKtts\input\</code>)</h2>
+            <div class="btn-row">
+              <button class="btn" id="btn-scan-input">Scan Input Folder</button>
+              <button class="btn primary" id="btn-export-lj">Export LJSpeech</button>
+            </div>
+          </div>
+          <div id="dataset-progress" class="progress-banner hidden"></div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>Episode</th><th>Captions</th><th>Duration</th><th>Clips</th><th>Status</th><th>Action</th></tr>
+              </thead>
+              <tbody id="episodes-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head"><h2>Dataset Distributions</h2></div>
+          <div class="charts-stack">
+            <div class="chart-box-sm"><canvas id="chart-dur-hist"></canvas></div>
+            <div class="chart-box-sm"><canvas id="chart-cps-hist"></canvas></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>Clip Inspector & Curator</h2>
+          <div class="filter-row">
+            <select id="flt-status">
+              <option value="all">All Status</option>
+              <option value="approved" selected>Approved</option>
+              <option value="rejected">Rejected</option>
+            </select>
+            <select id="flt-split">
+              <option value="all">All Splits</option>
+              <option value="train">Train</option>
+              <option value="val">Held-Out Val</option>
+            </select>
+            <input type="text" id="flt-search" placeholder="Search Macedonian transcript..." />
+            <button class="btn" id="btn-refresh-clips">Filter</button>
+          </div>
+        </div>
+
+        <div class="inspector-layout">
+          <div class="table-wrap clips-table-wrap">
+            <table>
+              <thead>
+                <tr><th>ID</th><th>Dur</th><th>Ch/s</th><th>RMS</th><th>Split</th><th>Status</th><th>Transcript (MK)</th></tr>
+              </thead>
+              <tbody id="clips-tbody"></tbody>
+            </table>
+          </div>
+
+          <div class="clip-detail" id="clip-detail">
+            <h3>Select a clip to inspect</h3>
+            <p class="muted">Play audio, inspect waveform &amp; spectrogram, edit Macedonian Cyrillic transcript, approve/reject, or move to held-out validation.</p>
+            <audio id="clip-audio" controls class="full-audio"></audio>
+            <div class="viz-group">
+              <label>Waveform</label>
+              <canvas id="clip-wave" width="460" height="72"></canvas>
+              <label>Log-Spectrogram</label>
+              <canvas id="clip-spec" width="460" height="110"></canvas>
+            </div>
+            <label>Macedonian Transcript</label>
+            <textarea id="clip-edit-text" rows="3"></textarea>
+            <div class="btn-row">
+              <select id="clip-edit-split">
+                <option value="train">train</option>
+                <option value="val">val (held-out)</option>
+              </select>
+              <button class="btn success" id="btn-clip-approve">Approve &amp; Save</button>
+              <button class="btn danger" id="btn-clip-reject">Reject</button>
+            </div>
+            <small class="muted" id="clip-meta-line"></small>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 2: TRAINING ==================== -->
+    <section id="tab-training" class="tab-panel">
+      <div class="grid-train-top">
+        <div class="card">
+          <div class="card-head">
+            <h2>Launch New Experiment</h2>
+            <span class="badge" id="runner-env-badge">Checking runners...</span>
+          </div>
+          <form id="run-form" class="form-grid">
+            <label>Run Name <input type="text" id="run-name" placeholder="mk_piper_v1" /></label>
+            <label>Architecture
+              <select id="run-arch">
+                <option value="piper">Piper (VITS — ONNX Real-Time)</option>
+                <option value="matcha">Matcha-TTS + Vocos</option>
+              </select>
+            </label>
+            <label>Execution Mode
+              <select id="run-mode">
+                <option value="auto">Auto (Real if installed, else Calibration)</option>
+                <option value="calibration">Calibration / Pipeline Verification</option>
+                <option value="real">Real GPU Training</option>
+              </select>
+            </label>
+            <label>Precision (8GB RTX 4070)
+              <select id="run-precision">
+                <option value="bf16" selected>bf16 (Ada Native)</option>
+                <option value="fp16">fp16</option>
+                <option value="fp32">fp32</option>
+              </select>
+            </label>
+            <label>Batch Size <input type="number" id="run-batch" value="6" min="1" max="64" /></label>
+            <label>Grad Accum <input type="number" id="run-accum" value="4" min="1" max="32" /></label>
+            <label>Learning Rate <input type="number" id="run-lr" value="0.0002" step="0.00005" /></label>
+            <label>Max Epochs <input type="number" id="run-epochs" value="40" min="1" max="2000" /></label>
+            <label>Val Interval (ep) <input type="number" id="run-val-int" value="5" min="1" max="100" /></label>
+            <label>Seed <input type="number" id="run-seed" value="42" /></label>
+            <label class="span-2">Warm-Start Checkpoint (optional)
+              <input type="text" id="run-warm" placeholder="Leave blank for from-scratch, or path to Slavic .ckpt" />
+            </label>
+            <label class="span-2">Experiment Notes / Hypothesis
+              <input type="text" id="run-notes" placeholder="e.g. Testing 22.05kHz solo podcast baseline with bf16" />
+            </label>
+            <div class="span-2 btn-row">
+              <button type="submit" class="btn primary">Start Training Run</button>
+            </div>
+          </form>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>Active / Selected Run Control</h2>
+            <select id="sel-run-view"></select>
+          </div>
+          <div class="run-control-box">
+            <div class="run-meta-grid">
+              <div><span>Status</span><strong id="rc-status">—</strong></div>
+              <div><span>Epoch / Step</span><strong id="rc-progress">—</strong></div>
+              <div><span>Best Val Loss</span><strong id="rc-best-val">—</strong></div>
+              <div><span>Elapsed / ETA</span><strong id="rc-time">—</strong></div>
+              <div><span>Git Commit</span><strong id="rc-git">—</strong></div>
+              <div><span>Arch / Mode</span><strong id="rc-arch">—</strong></div>
+            </div>
+            <div class="btn-row">
+              <button class="btn warn" id="btn-run-pause">Pause (Save Ckpt)</button>
+              <button class="btn success" id="btn-run-resume">Resume</button>
+              <button class="btn danger" id="btn-run-stop">Stop</button>
+              <a class="btn" id="btn-run-report" href="#" target="_blank">Export Report JSON</a>
+            </div>
+            <div class="log-box" id="run-logs"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head"><h2>Training &amp; Validation Losses</h2></div>
+          <div class="chart-box"><canvas id="chart-losses"></canvas></div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h2>Held-Out Quality Metrics (MCD dB &amp; RTF)</h2></div>
+          <div class="chart-box"><canvas id="chart-quality"></canvas></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><h2>Live Hardware Trace (GPU %, VRAM MB, Temp °C, CPU %)</h2></div>
+        <div class="chart-box"><canvas id="chart-telemetry"></canvas></div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 3: MACEDONIAN TESTER ==================== -->
+    <section id="tab-tester" class="tab-panel">
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head"><h2>Synthesize Macedonian Test Sentence</h2></div>
+          <div class="form-stack">
+            <label>Checkpoint
+              <select id="tester-ckpt"></select>
+            </label>
+            <label>Preset Phonetically Balanced MK Sentences
+              <select id="tester-presets"></select>
+            </label>
+            <label>Custom Macedonian Text (Cyrillic)
+              <textarea id="tester-text" rows="3" placeholder="Внесете македонска реченица за тестирање..."></textarea>
+            </label>
+            <div class="btn-row">
+              <button class="btn primary" id="btn-synthesize">Synthesize Preview</button>
+              <button class="btn" id="btn-val-batch">Run Held-Out Val Sample</button>
+            </div>
+          </div>
+
+          <div class="preview-player-box">
+            <h3>Latest Synthesized Output</h3>
+            <audio id="tester-audio" controls class="full-audio"></audio>
+            <div class="muted" id="tester-metrics">RTF: — | Duration: — | MCD: —</div>
+            <canvas id="tester-wave" width="520" height="72"></canvas>
+            <canvas id="tester-spec" width="520" height="110"></canvas>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head"><h2>Saved Previews &amp; Checkpoint Progression</h2></div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>Kind</th><th>Checkpoint</th><th>RTF</th><th>MCD</th><th>Text (MK)</th><th>Play</th></tr>
+              </thead>
+              <tbody id="previews-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 4: EXPERIMENT COMPARE ==================== -->
+    <section id="tab-compare" class="tab-panel">
+      <div class="card">
+        <div class="card-head">
+          <h2>All Saved Experiments (Traceable Registry)</h2>
+          <button class="btn" id="btn-refresh-compare">Refresh</button>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Overlay</th><th>Run Name</th><th>Arch/Mode</th><th>Status</th><th>Epochs</th><th>Best Val</th><th>Elapsed</th><th>Git</th><th>Notes</th></tr>
+            </thead>
+            <tbody id="compare-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><h2>Multi-Run Validation Loss Comparison</h2></div>
+        <div class="chart-box"><canvas id="chart-compare"></canvas></div>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>
