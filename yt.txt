@@ -1,0 +1,11 @@
+yt-dlp --write-auto-subs --sub-langs "mk.*" --convert-subs srt https://www.youtube.com/watch?v=3Ng_7o5KAh8
+
+yt-dlp -f "bestaudio[ext=m4a]/bestaudio" https://www.youtube.com/watch?v=3Ng_7o5KAh8
+
+yt-dlp -x --audio-format mp3 --audio-quality 0 https://www.youtube.com/watch?v=3Ng_7o5KAh8
+
+
+
+yt-dlp --skip-download --write-auto-subs --sub-langs "mk.*" --sub-format ttml --convert-subs srt https://www.youtube.com/watch?v=3Ng_7o5KAh8
+
+yt-dlp --skip-download --write-auto-subs --sub-langs "mk.*" --sub-format json3 https://www.youtube.com/watch?v=3Ng_7o5KAh8

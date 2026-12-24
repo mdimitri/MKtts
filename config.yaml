@@ -1,0 +1,31 @@
+project:
+  name: MKtts
+  language: mk
+  script: cyrillic
+
+paths:
+  raw_dataset_dir: dataset
+  processed_dir: processed
+  runs_dir: runs
+
+audio:
+  sample_rate: 22050
+  channels: 1
+  bit_depth: 16
+  min_clip_sec: 2.0
+  max_clip_sec: 10.0
+  pad_silence_sec: 0.15
+
+cleaning:
+  diarization: true          # Set false for solo-host podcasts
+  denoise: false             # Enable lightly (e.g. DeepFilterNet) only if noisy
+  min_chars_per_sec: 6.0     # Filter out abnormally slow/mismatched clips
+  max_chars_per_sec: 24.0    # Filter out sped-up/mismatched clips
+
+training:
+  target_architecture: piper # piper | matcha
+  vram_gb: 8
+  precision: fp16            # fp16 | bf16
+  batch_size: 6
+  grad_accum_steps: 4
+  max_audio_sec: 10.0

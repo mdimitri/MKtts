@@ -1,0 +1,46 @@
+# Python & environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.pytest_cache/
+*.egg-info/
+
+# Large audio, video & raw caption dumps
+dataset/*.m4a
+dataset/*.mp3
+dataset/*.wav
+dataset/*.flac
+dataset/*.ogg
+dataset/*.opus
+dataset/*.mp4
+dataset/*.mkv
+dataset/*.webm
+dataset/*.srt
+dataset/*.vtt
+dataset/*.json3
+dataset/*.ttml
+
+# Processed datasets, checkpoints & training outputs
+data/
+processed/
+wavs/
+models/
+checkpoints/
+lightning_logs/
+runs/
+outputs/
+*.ckpt
+*.pt
+*.pth
+*.onnx
+*.onnx.json
+*.safetensors
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
