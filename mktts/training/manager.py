@@ -81,6 +81,15 @@ class RunManager:
     def runner_status(self) -> dict[str, Any]:
         return {name: r.check_environment() for name, r in self.runners.items()}
 
+    def recover_stale_runs(self) -> int:
+        """On server startup, transition any interrupted 'running' runs to 'paused' so they can be resumed."""
+        recovered = 0
+        for r in self.db.list_runs():
+            if r["status"] in ("running", "pausing", "stopping"):
+                self.db.update_run(r["id"], {"status": "paused", "eta_sec": None})
+                recovered += 1
+        return recovered
+
     def active_run_id(self) -> str | None:
         with self._lock:
             return self._active_run_id
@@ -266,10 +275,20 @@ class RunManager:
             else:
                 self._execute_calibration_loop(run, run_dir)
         except Exception as exc:
-            self._log(run_id, run_dir, f"ERROR: {exc}")
+            err_msg = str(exc)
+            if "out of memory" in err_msg.lower():
+                err_msg += " (Tip: Lower Batch Size to 4 and keep Precision on bf16 for 8 GB VRAM.)"
+            self._log(run_id, run_dir, f"ERROR: {err_msg}")
             self.db.update_run(run_id, {"status": "failed"})
-            self._emit("run_status", {"run_id": run_id, "status": "failed", "error": str(exc)})
+            self._emit("run_status", {"run_id": run_id, "status": "failed", "error": err_msg})
         finally:
+            try:
+                import torch
+
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
             with self._lock:
                 self._active_proc = None
                 if self._active_run_id == run_id:

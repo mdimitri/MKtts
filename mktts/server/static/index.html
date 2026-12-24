@@ -79,6 +79,7 @@
             <h2 data-tip="Podcast audio files (.m4a, .mp3, .wav) paired with YouTube captions (.json3 or .mk.srt) found in D:\MKtts\input\ (and legacy dataset/).">Input Podcasts (<code>D:\MKtts\input\</code>)</h2>
             <div class="btn-row">
               <button class="btn" id="btn-scan-input" data-tip="Re-scans D:\MKtts\input\ and D:\MKtts\dataset\ for newly added podcast audio and caption files without overwriting existing clips.">Scan Input Folder</button>
+              <button class="btn" id="btn-process-all" data-tip="Queues and processes every discovered podcast episode that has captions and hasn't been sliced yet.">Process All Pending</button>
               <button class="btn primary" id="btn-export-lj" data-tip="Writes all approved clips into standard LJSpeech format (processed/ljspeech/wavs/ + metadata_train.csv + metadata_val.csv) for external trainers like Piper/Matcha.">Export LJSpeech</button>
             </div>
           </div>
@@ -125,9 +126,24 @@
               <option value="train">Train</option>
               <option value="val">Held-Out Val</option>
             </select>
+            <select id="flt-speaker" data-tip="Filter clips by clustered speaker ID (spk_0 is the dominant speaker by total audio duration).">
+              <option value="all">All Speakers</option>
+            </select>
             <input type="text" id="flt-search" placeholder="Search Macedonian transcript..." data-tip="Substring search across Macedonian Cyrillic transcripts (e.g. search for numbers, English words, or specific phonemes)." />
-            <button class="btn" id="btn-refresh-clips" data-tip="Apply the selected status, split, and text search filters to the clip table.">Filter</button>
+            <button class="btn" id="btn-refresh-clips" data-tip="Apply the selected status, split, speaker, and text search filters to the clip table.">Filter</button>
           </div>
+        </div>
+
+        <div class="speaker-bar">
+          <span class="muted" data-tip="For multi-person podcasts (host + guest), cluster voices offline by acoustic timbre so you can train a clean single-speaker TTS model.">Voice Isolation:</span>
+          <select id="spk-k" data-tip="Estimated number of distinct voices in your podcast episodes (usually 2 for host + guest).">
+            <option value="2" selected>2 speakers</option>
+            <option value="3">3 speakers</option>
+            <option value="4">4 speakers</option>
+          </select>
+          <button class="btn sm" id="btn-cluster-spk" data-tip="Analyzes acoustic voiceprints across all clips and labels spk_0 (dominant voice), spk_1, etc. No external tokens needed.">Cluster Speakers</button>
+          <button class="btn sm warn" id="btn-keep-spk" data-tip="Approves clips belonging to the speaker currently selected in the Speaker filter (or spk_0) and rejects all other speakers for clean single-voice TTS.">Keep Only Selected Speaker</button>
+          <span class="muted" style="margin-left:auto" data-tip="Click a clip row, then use keyboard shortcuts outside text boxes for rapid curation.">Shortcuts: <code>A</code> Approve+Next · <code>R</code> Reject+Next · <code>↑/↓</code> Navigate</span>
         </div>
 
         <div class="inspector-layout">
@@ -251,6 +267,9 @@
               <div data-tip="Exact Git commit hash recorded when this run started. An asterisk (*) indicates uncommitted code edits."><span>Git Commit</span><strong id="rc-git">—</strong></div>
               <div data-tip="Selected model architecture and execution mode (real GPU vs calibration)."><span>Arch / Mode</span><strong id="rc-arch">—</strong></div>
             </div>
+            <div class="run-progress-bar" data-tip="Epoch completion progress for the selected training run.">
+              <div id="rc-progress-fill" class="run-progress-fill"></div>
+            </div>
             <div class="btn-row">
               <button class="btn warn" id="btn-run-pause" data-tip="Gracefully pauses training after the current batch, saves model + optimizer state to a .pt checkpoint, and frees the GPU.">Pause (Save Ckpt)</button>
               <button class="btn success" id="btn-run-resume" data-tip="Restores model + optimizer state from the latest saved checkpoint of this run and continues from the exact epoch and step.">Resume</button>
@@ -331,13 +350,20 @@
             </label>
             <div class="btn-row">
               <button class="btn primary" id="btn-synthesize" data-tip="Runs neural inference (MKFlowTTS ODE + Vocos 24 kHz) on the text above, plays the audio, draws its spectrogram, and saves it to the history table.">Synthesize Preview</button>
-              <button class="btn" id="btn-val-batch" data-tip="Picks a held-out validation clip (unseen during training) and synthesizes its transcript so you can compare against ground truth.">Run Held-Out Val Sample</button>
+              <button class="btn" id="btn-val-batch" data-tip="Synthesizes the selected held-out validation clip (unseen during training) and loads the real human recording beside it for A/B comparison.">Run Held-Out Val Sample</button>
             </div>
+            <label data-tip="Choose any held-out validation clip (unseen during training) to compare Real Human audio vs. Model Checkpoint synthesis on the exact same Macedonian sentence.">Held-Out Validation Clip (A/B Reference)
+              <select id="tester-val-clip" data-tip="Select a held-out validation sentence to synthesize and compare side-by-side with the ground-truth podcast recording."></select>
+            </label>
           </div>
 
           <div class="preview-player-box">
             <h3 data-tip="Audio player and spectral analysis for the most recently synthesized or selected preview.">Latest Synthesized Output</h3>
             <audio id="tester-audio" controls class="full-audio" data-tip="Play synthesized 24 kHz Macedonian audio."></audio>
+            <div id="tester-ref-box" class="ref-audio-box hidden" data-tip="Original human recording from your held-out validation set for direct A/B listening against the synthesized model output.">
+              <span class="muted">Ground-Truth Human Reference (<code id="tester-ref-id"></code>):</span>
+              <audio id="tester-ref-audio" controls class="full-audio"></audio>
+            </div>
             <div class="muted" id="tester-metrics" data-tip="RTF = inference time ÷ audio length (<1.0 is real-time; 0.05 = 20x faster than real time). MCD = checkpoint validation distortion in dB.">RTF: — | Duration: — | MCD: —</div>
             <canvas id="tester-wave" width="520" height="72" data-tip="Synthesized audio waveform envelope."></canvas>
             <canvas id="tester-spec" width="520" height="110" data-tip="Synthesized log-spectrogram. Crisp harmonic formants indicate clear, natural speech; blurry energy indicates under-training."></canvas>

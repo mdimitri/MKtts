@@ -214,6 +214,39 @@ canvas { background: #070b13; border: 1px solid var(--border); border-radius: 6p
 .chart-box-sm { position: relative; height: 155px; }
 .charts-stack { display: flex; flex-direction: column; gap: 10px; }
 .preview-player-box { margin-top: 14px; display: flex; flex-direction: column; gap: 8px; }
+.ref-audio-box {
+  background: var(--panel-2);
+  border: 1px solid var(--success);
+  border-radius: 7px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.speaker-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  margin-bottom: 10px;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+}
+.run-progress-bar {
+  height: 7px;
+  background: #070b13;
+  border: 1px solid var(--border);
+  border-radius: 99px;
+  overflow: hidden;
+}
+.run-progress-fill {
+  height: 100%;
+  width: 0%;
+  background: linear-gradient(90deg, var(--accent), var(--success));
+  transition: width 0.35s ease;
+}
 .progress-banner {
   background: rgba(56, 189, 248, 0.14);
   border: 1px solid var(--accent);

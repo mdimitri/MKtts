@@ -18,6 +18,7 @@ from ..dataset.processor import (
     process_episode,
     scan_input_directory,
 )
+from ..dataset.speaker import bulk_filter_speaker, cluster_speakers
 from ..db import Database
 from ..inference.synthesizer import synthesize_preview
 from ..telemetry import sample_system_telemetry
@@ -108,8 +109,9 @@ class SynthesizeRequest(BaseModel):
 async def _on_startup() -> None:
     loop = asyncio.get_running_loop()
     hub.bind_loop(loop)
-    # Ensure input/ and other directories exist and discover initial episodes
+    # Ensure input/ and other directories exist, recover any interrupted runs, and discover episodes
     get_paths()
+    run_manager.recover_stale_runs()
     scan_input_directory(db, include_legacy_dataset=True)
 
     async def telemetry_loop() -> None:
@@ -270,6 +272,53 @@ def api_clip_visuals(clip_id: str) -> dict[str, Any]:
 @app.post("/api/dataset/export")
 def api_dataset_export() -> dict[str, Any]:
     return export_ljspeech(db)
+
+
+@app.post("/api/dataset/process-all")
+def api_process_all_pending() -> dict[str, Any]:
+    pending = [
+        e for e in db.list_episodes()
+        if e.get("caption_path") and e.get("status") != "processed"
+    ]
+    if not pending:
+        return {"status": "nothing_pending", "queued": 0}
+
+    def _batch_worker() -> None:
+        total = len(pending)
+        for i, ep in enumerate(pending, start=1):
+            ep_id = ep["id"]
+
+            def _cb(info: dict[str, Any], idx: int = i, name: str = ep["filename"]) -> None:
+                info["detail"] = f"[{idx}/{total}] {name}: {info.get('detail', '')}"
+                _processing_jobs[ep_id] = info
+                hub.broadcast_threadsafe({"type": "dataset_progress", **info})
+
+            try:
+                res = process_episode(db, ep_id, progress_cb=_cb)
+                _processing_jobs[ep_id] = {"episode_id": ep_id, "stage": "done", "pct": 100, **res}
+                hub.broadcast_threadsafe({"type": "dataset_progress", **_processing_jobs[ep_id]})
+            except Exception as exc:
+                _processing_jobs[ep_id] = {
+                    "episode_id": ep_id,
+                    "stage": "error",
+                    "pct": 0,
+                    "detail": f"[{i}/{total}] {exc}",
+                }
+                hub.broadcast_threadsafe({"type": "dataset_progress", **_processing_jobs[ep_id]})
+
+    threading.Thread(target=_batch_worker, daemon=True).start()
+    return {"status": "started", "queued": len(pending)}
+
+
+@app.post("/api/dataset/cluster-speakers")
+def api_cluster_speakers(n_speakers: int = 2) -> dict[str, Any]:
+    n_speakers = max(2, min(8, n_speakers))
+    return cluster_speakers(db, n_speakers=n_speakers)
+
+
+@app.post("/api/dataset/keep-speaker")
+def api_keep_speaker(speaker: str = "spk_0") -> dict[str, Any]:
+    return bulk_filter_speaker(db, keep_speaker=speaker)
 
 
 # ---- Training Runs ----

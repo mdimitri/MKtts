@@ -2,9 +2,11 @@
   const $ = (id) => document.getElementById(id);
   const state = {
     selectedClipId: null,
+    visibleClips: [],
     selectedRunId: null,
     activeRunId: null,
     runs: [],
+    valClips: [],
     compareIds: new Set(),
     charts: {},
   };
@@ -177,6 +179,20 @@
     $("st-rejected-cnt").textContent = `${stats.rejected_clips || 0} auto/manual rejected`;
     $("st-avg-cps").textContent = `${(stats.avg_cps || 0).toFixed(1)} ch/s`;
 
+    // Populate speaker filter dropdown
+    const spkSel = $("flt-speaker");
+    if (spkSel) {
+      const curSpk = spkSel.value || "all";
+      spkSel.innerHTML = `<option value="all">All Speakers</option>`;
+      (stats.speakers || []).forEach((s) => {
+        const opt = document.createElement("option");
+        opt.value = s.speaker;
+        opt.textContent = `${s.speaker} (${s.count} clips · ${fmtTime(s.sec)})`;
+        spkSel.appendChild(opt);
+      });
+      if ([...spkSel.options].some((o) => o.value === curSpk)) spkSel.value = curSpk;
+    }
+
     // Histograms
     const durH = makeHistogram(stats.durations || [], 12);
     makeOrUpdateChart("durHist", "chart-dur-hist", {
@@ -230,10 +246,12 @@
     const q = new URLSearchParams({
       status: $("flt-status").value,
       split: $("flt-split").value,
+      speaker: $("flt-speaker") ? $("flt-speaker").value : "all",
       search: $("flt-search").value.trim(),
       limit: "150",
     });
     const data = await api(`/api/dataset/clips?${q.toString()}`);
+    state.visibleClips = data.items || [];
     const tbody = $("clips-tbody");
     tbody.innerHTML = "";
     if (!data.items.length) {
@@ -299,6 +317,34 @@
     toast(`Scanned input/: found ${res.count} episode(s).`);
     await refreshDataset();
   });
+  $("btn-process-all").addEventListener("click", async () => {
+    const res = await api("/api/dataset/process-all", { method: "POST" });
+    if (res.queued === 0) toast("All episodes with captions are already processed.");
+    else toast(`Queued ${res.queued} pending episode(s) for processing...`);
+  });
+  $("btn-cluster-spk").addEventListener("click", async () => {
+    const k = Number($("spk-k").value || 2);
+    toast(`Clustering clips into ${k} speakers...`);
+    try {
+      const res = await api(`/api/dataset/cluster-speakers?n_speakers=${k}`, { method: "POST" });
+      const summary = (res.speakers || []).map((s) => `${s.speaker}: ${s.clips} clips (${fmtTime(s.duration_sec)})`).join(" | ");
+      toast(`Clustered ${res.clustered} clips — ${summary}`, 5500);
+      await refreshDataset();
+    } catch (err) {
+      toast(`Cluster error: ${err.message}`);
+    }
+  });
+  $("btn-keep-spk").addEventListener("click", async () => {
+    const spk = $("flt-speaker").value === "all" ? "spk_0" : $("flt-speaker").value;
+    if (!confirm(`Keep only speaker "${spk}" and reject all other speakers?`)) return;
+    try {
+      const res = await api(`/api/dataset/keep-speaker?speaker=${encodeURIComponent(spk)}`, { method: "POST" });
+      toast(`Kept ${res.kept_speaker}: rejected ${res.rejected_other_clips} other-speaker clip(s).`);
+      await refreshDataset();
+    } catch (err) {
+      toast(`Error: ${err.message}`);
+    }
+  });
   $("btn-export-lj").addEventListener("click", async () => {
     const res = await api("/api/dataset/export", { method: "POST" });
     toast(`Exported LJSpeech: ${res.train_clips} train + ${res.val_clips} val clips.`);
@@ -306,6 +352,32 @@
   $("btn-refresh-clips").addEventListener("click", refreshClips);
   $("btn-clip-approve").addEventListener("click", () => saveClipDecision("approved"));
   $("btn-clip-reject").addEventListener("click", () => saveClipDecision("rejected"));
+
+  // Rapid curation keyboard shortcuts on Tab 1
+  document.addEventListener("keydown", async (e) => {
+    if (!$("tab-dataset").classList.contains("active")) return;
+    const tag = (e.target.tagName || "").toLowerCase();
+    if (tag === "input" || tag === "textarea" || tag === "select") return;
+    if (!state.visibleClips.length) return;
+    const idx = state.visibleClips.findIndex((c) => c.id === state.selectedClipId);
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      const nextIdx = e.key === "ArrowDown"
+        ? Math.min(state.visibleClips.length - 1, idx + 1)
+        : Math.max(0, idx <= 0 ? 0 : idx - 1);
+      const nextClip = state.visibleClips[nextIdx];
+      const rows = document.querySelectorAll("#clips-tbody tr");
+      selectClip(nextClip, rows[nextIdx]);
+    } else if (e.key.toLowerCase() === "a" && idx >= 0) {
+      e.preventDefault();
+      await saveClipDecision("approved");
+      if (state.visibleClips[idx]) selectClip(state.visibleClips[idx]);
+    } else if (e.key.toLowerCase() === "r" && idx >= 0) {
+      e.preventDefault();
+      await saveClipDecision("rejected");
+      if (state.visibleClips[idx]) selectClip(state.visibleClips[idx]);
+    }
+  });
 
   // ---- Training Tab ----
   function clearRunDetailsUI() {
@@ -446,6 +518,9 @@
     $("rc-time").textContent = `${fmtTime(r.elapsed_sec)} / ETA ${fmtTime(r.eta_sec)}`;
     $("rc-git").textContent = `${r.git_commit || "—"}${r.git_dirty ? "*" : ""}`;
     $("rc-arch").textContent = `${r.architecture} (${r.mode})`;
+    const pct = Math.min(100, Math.round(((r.current_epoch || 0) / Math.max(1, r.max_epochs || 1)) * 100));
+    const fill = $("rc-progress-fill");
+    if (fill) fill.style.width = `${pct}%`;
     $("btn-run-report").href = `/api/runs/${runId}/report`;
 
     const logEl = $("run-logs");
@@ -614,7 +689,19 @@
 
   // ---- Macedonian Quality Tester Tab ----
   async function refreshPreviews() {
-    const data = await api("/api/tester/previews");
+    const [data, valData] = await Promise.all([
+      api("/api/tester/previews"),
+      api("/api/dataset/clips?status=approved&split=val&limit=40"),
+    ]);
+    state.valClips = valData.items || [];
+    const valSel = $("tester-val-clip");
+    if (valSel) {
+      const prevValClip = valSel.value;
+      valSel.innerHTML = state.valClips.length
+        ? state.valClips.map((c) => `<option value="${c.id}">${c.id} (${c.duration_sec}s) — ${c.text.slice(0, 62)}</option>`).join("")
+        : `<option value="">No held-out val clips yet</option>`;
+      if (prevValClip && state.valClips.some((c) => c.id === prevValClip)) valSel.value = prevValClip;
+    }
     const ckptSel = $("tester-ckpt");
     const prevVal = ckptSel.value;
     ckptSel.innerHTML = `<option value="">Ad-hoc / Latest Calibration</option>`;
@@ -651,6 +738,14 @@
     $("tester-audio").play().catch(() => {});
     if (p) {
       $("tester-metrics").textContent = `RTF: ${p.rtf} | Duration: ${p.duration_sec}s | MCD: ${p.mcd_db ?? "—"} dB`;
+      const refBox = $("tester-ref-box");
+      if (p.ref_clip_id && refBox) {
+        refBox.classList.remove("hidden");
+        $("tester-ref-id").textContent = p.ref_clip_id;
+        $("tester-ref-audio").src = `/api/dataset/clips/${p.ref_clip_id}/audio?t=${Date.now()}`;
+      } else if (refBox) {
+        refBox.classList.add("hidden");
+      }
     }
     try {
       const viz = await api(`/api/tester/previews/${previewId}/visuals`);
@@ -682,11 +777,11 @@
   });
 
   $("btn-val-batch").addEventListener("click", async () => {
-    const clips = await api("/api/dataset/clips?status=approved&split=val&limit=1");
-    if (!clips.items.length) {
+    if (!state.valClips.length) {
       return toast("No held-out val clips yet. Process an episode first.");
     }
-    const c = clips.items[0];
+    const chosenId = $("tester-val-clip")?.value;
+    const c = state.valClips.find((x) => x.id === chosenId) || state.valClips[0];
     $("tester-text").value = c.text;
     const [runId, ckptId] = ($("tester-ckpt").value || "|").split("|");
     const p = await api("/api/tester/synthesize", {
@@ -701,7 +796,7 @@
     });
     await refreshPreviews();
     await playPreview(p.id, [p]);
-    toast(`Synthesized held-out clip ${c.id}`);
+    toast(`Synthesized held-out clip ${c.id} — Ground-Truth A/B player loaded!`);
   });
 
   // ---- Experiment Compare Tab ----
