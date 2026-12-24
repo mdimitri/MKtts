@@ -153,45 +153,54 @@ def parse_json3(path: Path) -> list[CaptionSegment]:
         else:
             w["end"] = round(float(w["start"]) + est_dur, 3)
 
-    # 3. Group words into clean sentence/clause cues (splitting on . ? !, >>, or >0.65s pause)
+    # 3. Group words into clean sentence/clause cues (splitting on . ? !, >>, >0.55s pause,
+    #    or at the widest inter-word gap when an unpunctuated stretch approaches 8.5s)
     cues: list[CaptionSegment] = []
-    cur_start = float(words[0]["start"])
-    cur_end = float(words[0]["end"])
-    cur_spk = bool(words[0]["speaker_change"])
-    cur_words = [str(words[0]["text"])]
+    buf: list[dict[str, float | str | bool]] = [words[0]]
 
-    def flush_words() -> None:
-        txt = _WHITESPACE_RE.sub(" ", " ".join(cur_words)).strip()
-        if txt and cur_end > cur_start:
+    def flush_slice(slice_words: list[dict[str, float | str | bool]]) -> None:
+        if not slice_words:
+            return
+        txt = _WHITESPACE_RE.sub(" ", " ".join(str(x["text"]) for x in slice_words)).strip()
+        s0 = float(slice_words[0]["start"])
+        e0 = float(slice_words[-1]["end"])
+        if txt and e0 > s0:
             cues.append(
                 CaptionSegment(
-                    start_sec=round(cur_start, 3),
-                    end_sec=round(cur_end, 3),
+                    start_sec=round(s0, 3),
+                    end_sec=round(e0, 3),
                     text=txt,
-                    speaker_change=cur_spk,
+                    speaker_change=bool(slice_words[0]["speaker_change"]),
                 )
             )
 
     for w in words[1:]:
         w_start = float(w["start"])
-        w_end = float(w["end"])
-        w_text = str(w["text"])
         w_spk = bool(w["speaker_change"])
-        gap = w_start - cur_end
-        prev_ended_sentence = cur_words[-1].endswith((".", "?", "!"))
-        cur_dur = cur_end - cur_start
+        prev_end = float(buf[-1]["end"])
+        gap = w_start - prev_end
+        prev_ended_sentence = str(buf[-1]["text"]).endswith((".", "?", "!"))
+        cur_dur = prev_end - float(buf[0]["start"])
 
-        if w_spk or prev_ended_sentence or gap > 0.65 or cur_dur >= 8.5:
-            flush_words()
-            cur_start = w_start
-            cur_end = w_end
-            cur_spk = w_spk
-            cur_words = [w_text]
+        if w_spk or prev_ended_sentence or gap > 0.55:
+            flush_slice(buf)
+            buf = [w]
+        elif cur_dur >= 8.5 and len(buf) >= 4:
+            # Find the widest inter-word pause in the second half of buf instead of cutting mid-phrase
+            best_split = len(buf)
+            best_gap = -1.0
+            half = max(2, len(buf) // 2)
+            for j in range(half, len(buf)):
+                g = float(buf[j]["start"]) - float(buf[j - 1]["end"])
+                if g > best_gap:
+                    best_gap = g
+                    best_split = j
+            flush_slice(buf[:best_split])
+            buf = buf[best_split:] + [w]
         else:
-            cur_end = max(cur_end, w_end)
-            cur_words.append(w_text)
+            buf.append(w)
 
-    flush_words()
+    flush_slice(buf)
     return cues
 
 

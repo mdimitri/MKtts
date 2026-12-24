@@ -123,16 +123,17 @@ def _snap_to_silence_valley(
     audio: np.ndarray,
     sr: int,
     sample_idx: int,
-    search_sec: float = 0.16,
+    back_sec: float = 0.04,
+    forward_sec: float = 0.12,
+    frame_sec: float = 0.04,
 ) -> int:
-    """Snap a cut boundary to the quietest 20ms energy valley within ±search_sec."""
-    win = int(sr * search_sec)
-    frame = max(1, int(sr * 0.02))
-    lo = max(0, sample_idx - win)
-    hi = min(audio.size - frame, sample_idx + win)
+    """Snap a cut boundary to the quietest RMS energy valley in [-back_sec, +forward_sec]."""
+    frame = max(1, int(sr * frame_sec))
+    lo = max(0, sample_idx - int(sr * back_sec))
+    hi = min(audio.size - frame, sample_idx + int(sr * forward_sec))
     if hi <= lo:
         return max(0, min(audio.size, sample_idx))
-    hop = max(1, frame // 2)
+    hop = max(1, int(sr * 0.01))
     best_pos = sample_idx
     best_e = float("inf")
     for pos in range(lo, hi, hop):
@@ -252,11 +253,20 @@ def process_episode(
     clip_records: list[dict[str, Any]] = []
     total_utts = max(1, len(utterances))
 
+    prev_raw_end = -1
+    prev_snapped_end = 0
     for idx, utt in enumerate(utterances):
         raw_start = max(0, int(utt.start_sec * file_sr))
         raw_end = min(full_audio.size, int(utt.end_sec * file_sr))
-        start_sample = _snap_to_silence_valley(full_audio, file_sr, raw_start, search_sec=0.14)
-        end_sample = _snap_to_silence_valley(full_audio, file_sr, raw_end, search_sec=0.14)
+        if prev_raw_end >= 0 and abs(raw_start - prev_raw_end) <= int(0.12 * file_sr):
+            # Contiguous utterance: start at the exact pause where the previous clip ended
+            start_sample = prev_snapped_end
+        else:
+            # Start after silence/beginning: bias backward so the first syllable is never clipped
+            start_sample = _snap_to_silence_valley(full_audio, file_sr, raw_start, back_sec=0.10, forward_sec=0.04)
+        end_sample = _snap_to_silence_valley(full_audio, file_sr, raw_end, back_sec=0.04, forward_sec=0.12)
+        prev_raw_end = raw_end
+        prev_snapped_end = end_sample
         if end_sample <= start_sample:
             continue
 
