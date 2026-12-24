@@ -75,7 +75,7 @@ class ClipUpdate(BaseModel):
 
 class StartRunRequest(BaseModel):
     name: str | None = None
-    architecture: str = "piper"
+    architecture: str = "mkflow"
     mode: str = "auto"
     precision: str = "bf16"
     batch_size: int = 6

@@ -109,7 +109,13 @@ def synthesize_preview(
     onnx_path = _find_onnx_for_checkpoint(ckpt_path)
     piper_bin = shutil.which("piper")
 
-    if onnx_path and piper_bin:
+    if ckpt_path and ckpt_path.suffix == ".pt" and ckpt_path.exists():
+        from ..training.native_engine import synthesize_with_native_checkpoint
+
+        dur, rtf = synthesize_with_native_checkpoint(
+            ckpt_path=ckpt_path, text=text, out_wav=out_wav
+        )
+    elif onnx_path and piper_bin:
         t0 = time.perf_counter()
         subprocess.run(
             [piper_bin, "--model", str(onnx_path), "--output_file", str(out_wav)],

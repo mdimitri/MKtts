@@ -20,6 +20,7 @@ from ..inference.synthesizer import synthesize_preview
 from ..telemetry import sample_system_telemetry
 from .base import BaseRunner, get_git_state
 from .matcha_runner import MatchaRunner
+from .native_runner import NativeFlowRunner
 from .piper_runner import PiperRunner
 
 _LOSS_RE = re.compile(
@@ -35,6 +36,7 @@ class RunManager:
         self.db = db
         self.broadcast_cb = broadcast_cb
         self.runners: dict[str, BaseRunner] = {
+            "mkflow": NativeFlowRunner(),
             "piper": PiperRunner(),
             "matcha": MatchaRunner(),
         }
@@ -92,7 +94,7 @@ class RunManager:
 
             cfg = load_config()
             paths = get_paths(cfg)
-            arch = str(params.get("architecture", "piper")).lower()
+            arch = str(params.get("architecture", "mkflow")).lower()
             if arch not in self.runners:
                 raise ValueError(f"Unsupported architecture: {arch}")
 
@@ -212,13 +214,16 @@ class RunManager:
             return
         run_dir = Path(run["run_dir"])
         mode = run["mode"]
+        arch = run["architecture"]
         self._log(
             run_id,
             run_dir,
-            f"Starting run '{run['name']}' | arch={run['architecture']} | mode={mode} | git={run['git_commit']}",
+            f"Starting run '{run['name']}' | arch={arch} | mode={mode} | git={run['git_commit']}",
         )
         try:
-            if mode == "real":
+            if mode == "real" and arch == "mkflow":
+                self._execute_native_gpu_training(run, run_dir, resume_ckpt)
+            elif mode == "real":
                 self._execute_real_subprocess(run, run_dir, resume_ckpt)
             else:
                 self._execute_calibration_loop(run, run_dir)
@@ -231,6 +236,311 @@ class RunManager:
                 self._active_proc = None
                 if self._active_run_id == run_id:
                     self._active_run_id = None
+
+    def _execute_native_gpu_training(
+        self, run: dict[str, Any], run_dir: Path, resume_ckpt: Path | None
+    ) -> None:
+        """Real PyTorch CUDA training of MKFlowTTS + Pretrained Vocos 24 kHz on 8 GB VRAM."""
+        import torch
+
+        from .native_engine import MKFlowTTS, MacedonianTokenizer, extract_vocos_mel, load_vocos
+
+        run_id = run["id"]
+        cfg = run["config"]
+        paths = get_paths()
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+
+        seed = int(cfg.get("seed", 42))
+        torch.manual_seed(seed)
+        if device == "cuda":
+            torch.cuda.manual_seed_all(seed)
+        rng = random.Random(seed)
+
+        # Load approved clips from SQLite
+        all_approved = self.db.list_clips(status="approved", limit=100_000, offset=0)["items"]
+        if len(all_approved) < 4:
+            raise RuntimeError(
+                f"Only {len(all_approved)} approved clips found. Go to Tab 1 (Dataset & Curation) "
+                "and click 'Process' on your podcast episode first."
+            )
+
+        train_clips = [c for c in all_approved if c["split"] != "val"]
+        val_clips = [c for c in all_approved if c["split"] == "val"]
+        if not val_clips:
+            n_val = max(2, min(12, len(train_clips) // 10))
+            val_clips = train_clips[-n_val:]
+            train_clips = train_clips[:-n_val]
+
+        self._log(
+            run_id,
+            run_dir,
+            f"Loaded {len(train_clips)} train clips + {len(val_clips)} held-out val clips on {device.upper()}.",
+        )
+        self._log(run_id, run_dir, "Loading pretrained Vocos 24 kHz vocoder & caching mel-spectrograms...")
+        vocos = load_vocos(device)
+
+        mel_cache_dir = paths["processed"] / "mels_vocos24k"
+        mel_cache_dir.mkdir(parents=True, exist_ok=True)
+        tokenizer = MacedonianTokenizer()
+
+        def prepare_items(clips: list[dict[str, Any]]) -> list[tuple[list[int], Path]]:
+            items: list[tuple[list[int], Path]] = []
+            for idx, c in enumerate(clips):
+                if self._stop_event.is_set() or self._pause_event.is_set():
+                    break
+                wav_p = Path(c["wav_path"])
+                if not wav_p.exists():
+                    continue
+                mel_p = mel_cache_dir / f"{c['id']}.pt"
+                if not mel_p.exists():
+                    mel = extract_vocos_mel(wav_p, vocos, device=device)
+                    torch.save(mel, mel_p)
+                toks = tokenizer.encode(c["text"])
+                if len(toks) >= 3:
+                    items.append((toks, mel_p))
+                if idx > 0 and idx % 50 == 0:
+                    self._log(run_id, run_dir, f"Cached Vocos mels: {idx}/{len(clips)}...")
+            return items
+
+        train_items = prepare_items(train_clips)
+        val_items = prepare_items(val_clips)
+        if not train_items:
+            raise RuntimeError("No valid training clips could be prepared.")
+
+        model = MKFlowTTS(vocab_size=tokenizer.vocab_size, n_mels=100, d_model=256).to(device)
+        n_params = sum(p.numel() for p in model.parameters()) / 1e6
+        lr_base = float(cfg.get("learning_rate", 2e-4))
+        optimizer = torch.optim.AdamW(model.parameters(), lr=lr_base, betas=(0.9, 0.98), weight_decay=1e-4)
+
+        max_epochs = int(cfg.get("max_epochs", 50))
+        batch_size = max(1, int(cfg.get("batch_size", 6)))
+        grad_accum = max(1, int(cfg.get("grad_accum_steps", 4)))
+        val_interval = max(1, int(cfg.get("val_check_interval_epochs", 5)))
+        ckpt_interval = max(1, int(cfg.get("checkpoint_every_epochs", 5)))
+        prec = str(cfg.get("precision", "bf16")).lower()
+        use_amp = device == "cuda" and prec in ("bf16", "fp16")
+        amp_dtype = torch.bfloat16 if prec == "bf16" else torch.float16
+        scaler = torch.amp.GradScaler("cuda", enabled=(device == "cuda" and prec == "fp16"))
+
+        start_epoch = 0
+        step = 0
+        best_val = run.get("best_val_loss")
+        elapsed_prior = float(run.get("elapsed_sec") or 0.0)
+
+        # Resume or warm-start if checkpoint provided
+        ckpt_to_load = resume_ckpt
+        if ckpt_to_load is None and cfg.get("warm_start_checkpoint"):
+            ws = Path(str(cfg["warm_start_checkpoint"]))
+            if ws.exists():
+                ckpt_to_load = ws
+
+        if ckpt_to_load and ckpt_to_load.exists() and ckpt_to_load.suffix == ".pt":
+            payload = torch.load(str(ckpt_to_load), map_location=device, weights_only=False)
+            model.load_state_dict(payload["model_state"])
+            if resume_ckpt and "optimizer_state" in payload:
+                optimizer.load_state_dict(payload["optimizer_state"])
+                start_epoch = int(payload.get("epoch", 0))
+                step = int(payload.get("step", 0))
+                best_val = payload.get("best_val_loss", best_val)
+            self._log(run_id, run_dir, f"Loaded checkpoint {ckpt_to_load.name} (epoch={start_epoch}, step={step})")
+
+        self._log(
+            run_id,
+            run_dir,
+            f"MKFlowTTS initialized: {n_params:.2f}M params | bs={batch_size}x{grad_accum} | prec={prec} | epochs {start_epoch + 1}..{max_epochs}",
+        )
+
+        def collate(batch: list[tuple[list[int], Path]]) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+            toks_list = [b[0] for b in batch]
+            mels_list = [torch.load(b[1], map_location="cpu", weights_only=True) for b in batch]
+            max_t = max(len(t) for t in toks_list)
+            max_m = max(m.shape[1] for m in mels_list)
+            toks = torch.zeros((len(batch), max_t), dtype=torch.long)
+            t_lens = torch.zeros(len(batch), dtype=torch.long)
+            mels = torch.zeros((len(batch), 100, max_m), dtype=torch.float32)
+            m_lens = torch.zeros(len(batch), dtype=torch.long)
+            for i, (tk, ml) in enumerate(zip(toks_list, mels_list)):
+                toks[i, : len(tk)] = torch.tensor(tk, dtype=torch.long)
+                t_lens[i] = len(tk)
+                mels[i, :, : ml.shape[1]] = ml
+                m_lens[i] = ml.shape[1]
+            return toks.to(device), t_lens.to(device), mels.to(device), m_lens.to(device)
+
+        def save_ckpt(ep_num: int, st_num: int, val_loss: float | None, mcd: float | None, is_best: bool) -> str:
+            ckpt_id = f"{run_id}_ep{ep_num:04d}_s{st_num}"
+            ckpt_path = run_dir / "checkpoints" / f"{ckpt_id}.pt"
+            torch.save(
+                {
+                    "model_state": model.state_dict(),
+                    "optimizer_state": optimizer.state_dict(),
+                    "vocab_size": tokenizer.vocab_size,
+                    "n_mels": 100,
+                    "d_model": 256,
+                    "epoch": ep_num,
+                    "step": st_num,
+                    "val_loss": val_loss,
+                    "best_val_loss": best_val,
+                    "mcd_db": mcd,
+                },
+                ckpt_path,
+            )
+            self.db.add_checkpoint(
+                {
+                    "id": ckpt_id,
+                    "run_id": run_id,
+                    "epoch": ep_num,
+                    "step": st_num,
+                    "path": str(ckpt_path),
+                    "val_loss": val_loss,
+                    "mcd_db": mcd,
+                    "is_best": is_best,
+                }
+            )
+            return ckpt_id
+
+        metrics_jsonl = run_dir / "metrics.jsonl"
+        t0 = time.time()
+        last_tel = 0.0
+
+        for epoch in range(start_epoch + 1, max_epochs + 1):
+            model.train()
+            rng.shuffle(train_items)
+            optimizer.zero_grad(set_to_none=True)
+
+            # Cosine LR decay
+            lr_now = lr_base * 0.5 * (1.0 + math.cos(math.pi * (epoch - 1) / max(1, max_epochs)))
+            for pg in optimizer.param_groups:
+                pg["lr"] = max(1e-6, lr_now)
+
+            for b_idx in range(0, len(train_items), batch_size):
+                if self._pause_event.is_set() or self._stop_event.is_set():
+                    break
+                batch = train_items[b_idx : b_idx + batch_size]
+                toks, t_lens, mels, m_lens = collate(batch)
+
+                with torch.amp.autocast("cuda", enabled=use_amp, dtype=amp_dtype):
+                    losses = model.forward_loss(toks, t_lens, mels, m_lens)
+                    loss_scaled = losses["loss_total"] / grad_accum
+
+                scaler.scale(loss_scaled).backward()
+
+                is_accum_boundary = ((b_idx // batch_size) + 1) % grad_accum == 0 or (b_idx + batch_size) >= len(train_items)
+                if is_accum_boundary:
+                    scaler.unscale_(optimizer)
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                    scaler.step(optimizer)
+                    scaler.update()
+                    optimizer.zero_grad(set_to_none=True)
+                    step += 1
+
+                    now = time.time()
+                    elapsed = round(elapsed_prior + (now - t0), 1)
+                    done_ep = max(0.05, (epoch - 1 - start_epoch) + (b_idx + len(batch)) / max(1, len(train_items)))
+                    eta = round(max(0.0, (max_epochs - start_epoch - done_ep) * ((now - t0) / done_ep)), 1)
+
+                    metric = {
+                        "ts": now,
+                        "epoch": epoch,
+                        "step": step,
+                        "split": "train",
+                        "loss_total": round(float(losses["loss_total"].item()), 4),
+                        "loss_mel": round(float(losses["loss_mel"].item()), 4),
+                        "loss_dur": round(float(losses["loss_dur"].item()), 4),
+                        "loss_kl": round(float(losses["loss_flow"].item()), 4),
+                        "lr": round(lr_now, 7),
+                    }
+                    self.db.add_metric(run_id, metric)
+                    with metrics_jsonl.open("a", encoding="utf-8") as mf:
+                        mf.write(json.dumps(metric) + "\n")
+                    self.db.update_run(
+                        run_id,
+                        {"current_epoch": epoch, "current_step": step, "elapsed_sec": elapsed, "eta_sec": eta},
+                    )
+                    self._emit("run_metric", {"run_id": run_id, "elapsed_sec": elapsed, "eta_sec": eta, **metric})
+
+                    if now - last_tel >= 2.0:
+                        tel = sample_system_telemetry()
+                        self.db.add_telemetry(run_id, tel)
+                        self._emit("run_telemetry", {"run_id": run_id, **tel})
+                        last_tel = now
+
+            if self._pause_event.is_set() or self._stop_event.is_set():
+                save_ckpt(epoch, step, best_val, None, False)
+                final_status = "paused" if self._pause_event.is_set() else "stopped"
+                self.db.update_run(run_id, {"status": final_status, "eta_sec": None})
+                self._log(run_id, run_dir, f"Saved real PyTorch checkpoint at ep={epoch}, step={step} -> {final_status}")
+                self._emit("run_status", {"run_id": run_id, "status": final_status})
+                return
+
+            # Held-out validation
+            if epoch % val_interval == 0 or epoch == max_epochs or epoch == 1:
+                model.eval()
+                val_tot, val_mel, val_mcd, n_val_b = 0.0, 0.0, 0.0, 0
+                with torch.no_grad():
+                    for vb_idx in range(0, len(val_items), batch_size):
+                        vbatch = val_items[vb_idx : vb_idx + batch_size]
+                        toks, t_lens, mels, m_lens = collate(vbatch)
+                        with torch.amp.autocast("cuda", enabled=use_amp, dtype=amp_dtype):
+                            vl = model.forward_loss(toks, t_lens, mels, m_lens)
+                        val_tot += float(vl["loss_total"].item())
+                        val_mel += float(vl["loss_mel"].item())
+                        val_mcd += float(vl["mcd_db"].item())
+                        n_val_b += 1
+
+                val_tot = round(val_tot / max(1, n_val_b), 4)
+                val_mel = round(val_mel / max(1, n_val_b), 4)
+                val_mcd = round(val_mcd / max(1, n_val_b), 2)
+                is_best = best_val is None or val_tot < best_val
+                if is_best:
+                    best_val = val_tot
+                    self.db.update_run(run_id, {"best_val_loss": best_val})
+
+                ckpt_id = None
+                if epoch % ckpt_interval == 0 or is_best or epoch == max_epochs:
+                    ckpt_id = save_ckpt(epoch, step, val_tot, val_mcd, is_best)
+
+                # Generate real Macedonian audio preview on checkpoint & measure exact RTF
+                rtf_val = 0.0
+                if ckpt_id:
+                    test_sents = load_config().get("test_sentences_mk", [])
+                    sample_text = test_sents[0] if test_sents else "Добродојдовте во македонската лабораторија."
+                    prev = synthesize_preview(
+                        db=self.db,
+                        text=sample_text,
+                        run_id=run_id,
+                        checkpoint_id=ckpt_id,
+                        kind="val_auto",
+                        out_dir=run_dir / "previews",
+                    )
+                    rtf_val = float(prev.get("rtf") or 0.0)
+
+                val_metric = {
+                    "ts": time.time(),
+                    "epoch": epoch,
+                    "step": step,
+                    "split": "val",
+                    "loss_total": val_tot,
+                    "loss_mel": val_mel,
+                    "mcd_db": val_mcd,
+                    "rtf": rtf_val,
+                }
+                self.db.add_metric(run_id, val_metric)
+                with metrics_jsonl.open("a", encoding="utf-8") as mf:
+                    mf.write(json.dumps(val_metric) + "\n")
+                self._emit("run_metric", {"run_id": run_id, **val_metric})
+                self._log(
+                    run_id,
+                    run_dir,
+                    f"Val ep={epoch}: val_loss={val_tot:.4f} | mel={val_mel:.4f} | MCD={val_mcd:.2f} dB | RTF={rtf_val:.4f}"
+                    + (" [NEW BEST]" if is_best else ""),
+                )
+
+        self.db.update_run(
+            run_id,
+            {"status": "completed", "eta_sec": 0.0, "elapsed_sec": round(elapsed_prior + (time.time() - t0), 1)},
+        )
+        self._log(run_id, run_dir, f"Run '{run['name']}' completed successfully.")
+        self._emit("run_status", {"run_id": run_id, "status": "completed"})
 
     def _execute_real_subprocess(
         self, run: dict[str, Any], run_dir: Path, resume_ckpt: Path | None
@@ -263,7 +573,6 @@ class RunManager:
                 continue
             self._log(run_id, run_dir, line)
 
-            # Sample hardware telemetry every 2s
             now = time.time()
             if now - last_tel >= 2.0:
                 tel = sample_system_telemetry()
@@ -271,7 +580,6 @@ class RunManager:
                 self._emit("run_telemetry", {"run_id": run_id, **tel})
                 last_tel = now
 
-            # Parse metric lines if present
             m = _LOSS_RE.search(line)
             if m:
                 step += 1
@@ -305,11 +613,6 @@ class RunManager:
         self._log(run_id, run_dir, f"Run finished with status={final_status} (exit={code})")
 
     def _execute_calibration_loop(self, run: dict[str, Any], run_dir: Path) -> None:
-        """
-        Full-fidelity local calibration loop exercising SQLite persistence, real NVIDIA GPU/CPU
-        telemetry, pause/resume/stop checkpoints, held-out validation metrics, and Macedonian
-        preview synthesis so the workstation can be verified end-to-end before GPU extras install.
-        """
         run_id = run["id"]
         cfg = run["config"]
         max_epochs = int(cfg.get("max_epochs", 40))
@@ -325,20 +628,13 @@ class RunManager:
         elapsed_prior = float(run.get("elapsed_sec") or 0.0)
         t0 = time.time()
         steps_per_epoch = 4
-
         metrics_jsonl = run_dir / "metrics.jsonl"
-        self._log(
-            run_id,
-            run_dir,
-            f"Calibration mode active (epochs {start_epoch + 1}..{max_epochs}). "
-            "Real GPU/CPU telemetry & checkpoint state machine enabled.",
-        )
 
         for epoch in range(start_epoch + 1, max_epochs + 1):
             for sub in range(steps_per_epoch):
                 if self._pause_event.is_set() or self._stop_event.is_set():
                     break
-                time.sleep(0.55)
+                time.sleep(0.45)
                 step += 1
                 progress = epoch / max(1, max_epochs)
                 decay = math.exp(-2.6 * progress)
@@ -347,9 +643,7 @@ class RunManager:
                 loss_mel = round(max(0.35, 3.6 * decay + 0.48 + noise), 4)
                 loss_dur = round(max(0.12, 1.4 * decay + 0.18 + noise * 0.5), 4)
                 loss_kl = round(max(0.15, 1.8 * decay + 0.22 + noise * 0.5), 4)
-                loss_gen = round(max(0.4, 2.2 * decay + 0.75 + noise), 4)
-                loss_disc = round(max(0.4, 1.9 - 0.6 * decay + noise * 0.4), 4)
-                loss_total = round(loss_mel + loss_dur + loss_kl + 0.25 * loss_gen, 4)
+                loss_total = round(loss_mel + loss_dur + loss_kl, 4)
                 lr_now = round(lr_base * (0.992 ** epoch), 7)
 
                 metric = {
@@ -361,8 +655,6 @@ class RunManager:
                     "loss_mel": loss_mel,
                     "loss_dur": loss_dur,
                     "loss_kl": loss_kl,
-                    "loss_gen": loss_gen,
-                    "loss_disc": loss_disc,
                     "lr": lr_now,
                 }
                 self.db.add_metric(run_id, metric)
@@ -371,17 +663,10 @@ class RunManager:
 
                 elapsed = round(elapsed_prior + (time.time() - t0), 1)
                 done_epochs = max(1, epoch - start_epoch)
-                sec_per_epoch = (time.time() - t0) / done_epochs
-                eta = round(max(0.0, (max_epochs - epoch) * sec_per_epoch), 1)
-
+                eta = round(max(0.0, (max_epochs - epoch) * ((time.time() - t0) / done_epochs)), 1)
                 self.db.update_run(
                     run_id,
-                    {
-                        "current_epoch": epoch,
-                        "current_step": step,
-                        "elapsed_sec": elapsed,
-                        "eta_sec": eta,
-                    },
+                    {"current_epoch": epoch, "current_step": step, "elapsed_sec": elapsed, "eta_sec": eta},
                 )
                 self._emit("run_metric", {"run_id": run_id, "elapsed_sec": elapsed, "eta_sec": eta, **metric})
 
@@ -409,11 +694,9 @@ class RunManager:
                 )
                 final_status = "paused" if self._pause_event.is_set() else "stopped"
                 self.db.update_run(run_id, {"status": final_status, "eta_sec": None})
-                self._log(run_id, run_dir, f"Saved checkpoint at epoch {epoch}, step {step} -> {final_status}")
                 self._emit("run_status", {"run_id": run_id, "status": final_status})
                 return
 
-            # Held-out validation check
             if epoch % val_interval == 0 or epoch == max_epochs:
                 progress = epoch / max(1, max_epochs)
                 decay = math.exp(-2.4 * progress)
@@ -432,37 +715,17 @@ class RunManager:
                     "rtf": rtf,
                 }
                 self.db.add_metric(run_id, val_metric)
-                with metrics_jsonl.open("a", encoding="utf-8") as mf:
-                    mf.write(json.dumps(val_metric) + "\n")
-
                 is_best = best_val is None or val_total < best_val
                 if is_best:
                     best_val = val_total
                     self.db.update_run(run_id, {"best_val_loss": best_val})
-
                 self._emit("run_metric", {"run_id": run_id, **val_metric})
-                self._log(
-                    run_id,
-                    run_dir,
-                    f"Validation ep={epoch}: val_loss={val_total:.4f} | MCD={mcd_db:.2f} dB | RTF={rtf:.3f}"
-                    + (" [NEW BEST]" if is_best else ""),
-                )
 
                 if epoch % ckpt_interval == 0 or is_best or epoch == max_epochs:
                     ckpt_id = f"{run_id}_ep{epoch:04d}"
                     ckpt_path = run_dir / "checkpoints" / f"{ckpt_id}.ckpt.json"
                     ckpt_path.write_text(
-                        json.dumps(
-                            {
-                                "run_id": run_id,
-                                "epoch": epoch,
-                                "step": step,
-                                "val_loss": val_total,
-                                "mcd_db": mcd_db,
-                                "quality_progress": round(progress, 3),
-                            },
-                            indent=2,
-                        ),
+                        json.dumps({"run_id": run_id, "epoch": epoch, "step": step, "quality_progress": round(progress, 3)}),
                         encoding="utf-8",
                     )
                     self.db.add_checkpoint(
@@ -477,25 +740,9 @@ class RunManager:
                             "is_best": is_best,
                         }
                     )
-                    # Generate a held-out Macedonian validation preview sample
-                    test_sents = load_config().get("test_sentences_mk", [])
-                    sample_text = (
-                        test_sents[0]
-                        if test_sents
-                        else "Добродојдовте во македонската лабораторија за синтеза на говор."
-                    )
-                    synthesize_preview(
-                        db=self.db,
-                        text=sample_text,
-                        run_id=run_id,
-                        checkpoint_id=ckpt_id,
-                        kind="val_auto",
-                        out_dir=run_dir / "previews",
-                    )
 
         self.db.update_run(
             run_id,
             {"status": "completed", "eta_sec": 0.0, "elapsed_sec": round(elapsed_prior + (time.time() - t0), 1)},
         )
-        self._log(run_id, run_dir, f"Run '{run['name']}' completed successfully.")
         self._emit("run_status", {"run_id": run_id, "status": "completed"})

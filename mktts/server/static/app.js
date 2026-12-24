@@ -689,10 +689,13 @@
     const sys = await api("/api/system");
     updateTelemetryUI({ ...sys.telemetry, active_run_id: sys.active_run_id });
     $("git-badge").textContent = `git: ${sys.git.git_commit}${sys.git.git_dirty ? "*" : ""}`;
+    const mkflowInfo = sys.runners?.mkflow;
     const piperInfo = sys.runners?.piper;
-    $("runner-env-badge").textContent = piperInfo?.ready
-      ? "GPU Trainer Ready (CUDA)"
-      : "Calibration Ready · Install PyTorch/Piper for GPU Train";
+    $("runner-env-badge").textContent = mkflowInfo?.ready
+      ? `GPU Ready: ${mkflowInfo.message}`
+      : piperInfo?.ready
+      ? "Piper GPU Ready (CUDA)"
+      : "Calibration Ready · Install PyTorch CUDA + Vocos";
 
     const presetSel = $("tester-presets");
     presetSel.innerHTML = "";

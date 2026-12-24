@@ -13,7 +13,7 @@ paths:
   db_path: mktts.db
 
 audio:
-  sample_rate: 22050
+  sample_rate: 24000
   channels: 1
   bit_depth: 16
   min_clip_sec: 2.0
@@ -29,7 +29,7 @@ cleaning:
   min_val_clips: 10
 
 training:
-  target_architecture: piper
+  target_architecture: mkflow
   vram_gb: 8
   precision: bf16
   batch_size: 6
