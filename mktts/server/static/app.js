@@ -308,6 +308,103 @@
   $("btn-clip-reject").addEventListener("click", () => saveClipDecision("rejected"));
 
   // ---- Training Tab ----
+  function clearRunDetailsUI() {
+    $("rc-status").textContent = "—";
+    $("rc-progress").textContent = "—";
+    $("rc-best-val").textContent = "—";
+    $("rc-time").textContent = "—";
+    $("rc-git").textContent = "—";
+    $("rc-arch").textContent = "—";
+    $("run-logs").textContent = "";
+    renderRunCharts([], []);
+  }
+
+  function renderRunsHistoryTable() {
+    const tbody = $("runs-history-tbody");
+    if (!tbody) return;
+    tbody.innerHTML = "";
+    if (!state.runs.length) {
+      tbody.innerHTML = `<tr><td colspan="8" class="muted">No saved runs yet. Configure parameters above and click Start Training Run.</td></tr>`;
+      return;
+    }
+    state.runs.forEach((r) => {
+      const tr = document.createElement("tr");
+      if (r.id === state.selectedRunId) tr.classList.add("selected");
+      const isRunning = r.status === "running" || r.status === "pausing" || r.status === "stopping";
+      const createdStr = r.created_at ? new Date(r.created_at * 1000).toLocaleString() : "—";
+      const resumeLabel = r.status === "completed" ? "Resume (+25ep)" : "Resume";
+      const resumeTip = r.status === "completed"
+        ? "Continues training this completed run for +25 more epochs from its latest .pt checkpoint."
+        : "Resumes this run from its latest saved checkpoint and optimizer state.";
+      tr.innerHTML = `
+        <td title="${r.id}"><strong>${r.name}</strong><br><small class="muted">${r.id}</small></td>
+        <td><span class="pill ${r.status}">${r.status}</span></td>
+        <td><strong>${r.current_epoch} / ${r.max_epochs} ep</strong><br><small class="muted">${r.current_step} steps</small></td>
+        <td><strong>${fmtTime(r.elapsed_sec)}</strong></td>
+        <td>${r.best_val_loss !== null && r.best_val_loss !== undefined ? Number(r.best_val_loss).toFixed(4) : "—"}</td>
+        <td>${r.architecture} / ${r.mode}</td>
+        <td><small class="muted">${createdStr}</small></td>
+        <td>
+          <div class="btn-row">
+            <button class="btn sm" data-run-sel="${r.id}" data-tip="Select this run to inspect its loss curves, hardware trace, checkpoints, and logs.">Select</button>
+            <button class="btn sm success" data-run-res="${r.id}" data-tip="${resumeTip}" ${isRunning || state.activeRunId ? "disabled" : ""}>${resumeLabel}</button>
+            <button class="btn sm danger" data-run-del="${r.id}" data-tip="Permanently delete this run from SQLite and remove its checkpoints/logs from disk." ${isRunning ? "disabled" : ""}>Delete</button>
+          </div>
+        </td>
+      `;
+      tr.addEventListener("click", () => {
+        state.selectedRunId = r.id;
+        $("sel-run-view").value = r.id;
+        renderRunsHistoryTable();
+        loadRunDetails(r.id);
+      });
+      tbody.appendChild(tr);
+    });
+
+    tbody.querySelectorAll("[data-run-sel]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        state.selectedRunId = btn.dataset.runSel;
+        $("sel-run-view").value = state.selectedRunId;
+        renderRunsHistoryTable();
+        loadRunDetails(state.selectedRunId);
+        toast(`Selected run ${state.selectedRunId}`);
+      });
+    });
+
+    tbody.querySelectorAll("[data-run-res]").forEach((btn) => {
+      btn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        const id = btn.dataset.runRes;
+        try {
+          await api(`/api/runs/${id}/resume`, { method: "POST" });
+          toast(`Resumed run ${id} from latest checkpoint.`);
+          await refreshRunsList(id);
+        } catch (err) {
+          toast(`Resume failed: ${err.message}`);
+        }
+      });
+    });
+
+    tbody.querySelectorAll("[data-run-del]").forEach((btn) => {
+      btn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        const id = btn.dataset.runDel;
+        if (!confirm(`Delete run "${id}" and all its checkpoints, metrics, and previews?`)) return;
+        try {
+          await api(`/api/runs/${id}`, { method: "DELETE" });
+          if (state.selectedRunId === id) state.selectedRunId = null;
+          state.compareIds.delete(id);
+          toast(`Deleted run ${id}.`);
+          await refreshRunsList();
+          await refreshPreviews();
+        } catch (err) {
+          toast(`Delete failed: ${err.message}`);
+        }
+      });
+    });
+  }
+
   async function refreshRunsList(selectId = null) {
     const data = await api("/api/runs");
     state.runs = data.runs;
@@ -316,17 +413,26 @@
     sel.innerHTML = "";
     if (!state.runs.length) {
       sel.innerHTML = `<option value="">No runs yet</option>`;
+      state.selectedRunId = null;
+      renderRunsHistoryTable();
+      clearRunDetailsUI();
       return;
     }
     state.runs.forEach((r) => {
       const opt = document.createElement("option");
       opt.value = r.id;
-      opt.textContent = `${r.name} [${r.status}] (${r.architecture}/${r.mode})`;
+      opt.textContent = `${r.name} [${r.status}] · ${r.current_epoch}/${r.max_epochs} ep · ${fmtTime(r.elapsed_sec)}`;
       sel.appendChild(opt);
     });
-    const target = selectId || state.selectedRunId || state.activeRunId || state.runs[0].id;
+    const exists = (id) => state.runs.some((r) => r.id === id);
+    const target =
+      (selectId && exists(selectId) && selectId) ||
+      (state.selectedRunId && exists(state.selectedRunId) && state.selectedRunId) ||
+      (state.activeRunId && exists(state.activeRunId) && state.activeRunId) ||
+      state.runs[0].id;
     state.selectedRunId = target;
     sel.value = target;
+    renderRunsHistoryTable();
     await loadRunDetails(target);
   }
 
@@ -426,7 +532,26 @@
 
   $("sel-run-view").addEventListener("change", (e) => {
     state.selectedRunId = e.target.value;
+    renderRunsHistoryTable();
     loadRunDetails(state.selectedRunId);
+  });
+
+  $("btn-runs-refresh").addEventListener("click", async () => {
+    await refreshRunsList(state.selectedRunId);
+    toast("Refreshed saved runs.");
+  });
+
+  $("btn-runs-clear-all").addEventListener("click", async () => {
+    if (!confirm("Delete ALL non-running old runs, their checkpoints, logs, and previews?")) return;
+    try {
+      const res = await api("/api/runs", { method: "DELETE" });
+      state.compareIds.clear();
+      toast(`Cleared ${res.deleted_count} old run(s).`);
+      await refreshRunsList();
+      await refreshPreviews();
+    } catch (err) {
+      toast(`Clear failed: ${err.message}`);
+    }
   });
 
   $("run-form").addEventListener("submit", async (e) => {

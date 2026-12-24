@@ -318,9 +318,25 @@ def api_pause_run(run_id: str) -> dict[str, Any]:
 
 
 @app.post("/api/runs/{run_id}/resume")
-def api_resume_run(run_id: str) -> dict[str, Any]:
+def api_resume_run(run_id: str, extra_epochs: int = 0) -> dict[str, Any]:
     try:
-        return run_manager.resume_run(run_id)
+        return run_manager.resume_run(run_id, extra_epochs=extra_epochs)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.delete("/api/runs/{run_id}")
+def api_delete_run(run_id: str) -> dict[str, Any]:
+    try:
+        return run_manager.delete_run(run_id)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.delete("/api/runs")
+def api_clear_runs() -> dict[str, Any]:
+    try:
+        return run_manager.clear_old_runs()
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

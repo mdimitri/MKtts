@@ -262,6 +262,33 @@
         </div>
       </div>
 
+      <div class="card">
+        <div class="card-head">
+          <h2 data-tip="All saved training runs stored in SQLite and runs/. Shows exact epochs trained, total GPU time spent, and lets you select, resume, or delete runs.">Saved Runs History</h2>
+          <div class="btn-row">
+            <button class="btn" id="btn-runs-refresh" data-tip="Reload the list of saved runs, epoch counts, and elapsed training times.">Refresh Runs</button>
+            <button class="btn danger" id="btn-runs-clear-all" data-tip="Permanently deletes all non-running old runs from SQLite and removes their checkpoint/log folders from D:\MKtts\runs\.">Clear Old Runs</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th data-tip="Experiment name and unique run ID.">Run Name</th>
+                <th data-tip="Current run status (running, paused, stopped, completed, failed).">Status</th>
+                <th data-tip="Number of epochs trained out of Max Epochs, plus total optimizer steps.">Epochs Trained</th>
+                <th data-tip="Total active training time spent on this run.">Time Spent</th>
+                <th data-tip="Lowest held-out validation loss reached.">Best Val</th>
+                <th data-tip="Model architecture and mode (real GPU vs calibration).">Arch / Mode</th>
+                <th data-tip="When this run was created.">Created</th>
+                <th data-tip="Select to inspect charts/logs, Resume from latest checkpoint (auto-adds +25 epochs if completed), or Delete.">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="runs-history-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
       <div class="grid-2">
         <div class="card">
           <div class="card-head">

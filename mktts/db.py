@@ -411,6 +411,15 @@ class Database:
                 out.append(d)
             return out
 
+    def delete_run(self, run_id: str) -> dict[str, Any] | None:
+        run = self.get_run(run_id)
+        if not run:
+            return None
+        with self.connect() as conn:
+            conn.execute("DELETE FROM previews WHERE run_id = ?", (run_id,))
+            conn.execute("DELETE FROM runs WHERE id = ?", (run_id,))
+        return run
+
     def add_metric(self, run_id: str, m: dict[str, Any]) -> None:
         with self.connect() as conn:
             conn.execute(

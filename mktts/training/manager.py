@@ -180,20 +180,34 @@ class RunManager:
         self._emit("run_status", {"run_id": run_id, "status": "stopping"})
         return run  # type: ignore[return-value]
 
-    def resume_run(self, run_id: str) -> dict[str, Any]:
+    def resume_run(self, run_id: str, extra_epochs: int = 0) -> dict[str, Any]:
         with self._lock:
             if self._active_run_id is not None:
                 raise RuntimeError(f"Another run ({self._active_run_id}) is already active.")
             run = self.db.get_run(run_id)
             if not run:
                 raise ValueError(f"Run {run_id} not found")
-            if run["status"] not in ("paused", "stopped", "failed"):
+            if run["status"] not in ("paused", "stopped", "failed", "completed"):
                 raise RuntimeError(f"Cannot resume run in status '{run['status']}'")
 
             ckpts = self.db.list_checkpoints(run_id)
             resume_ckpt = Path(ckpts[0]["path"]) if ckpts else None
 
-            self.db.update_run(run_id, {"status": "running"})
+            cur_ep = int(run.get("current_epoch") or 0)
+            max_ep = int(run.get("max_epochs") or 50)
+            if extra_epochs > 0:
+                max_ep = max(max_ep, cur_ep) + int(extra_epochs)
+            elif cur_ep >= max_ep:
+                max_ep = cur_ep + 25
+
+            cfg = dict(run.get("config") or {})
+            cfg["max_epochs"] = max_ep
+            with self.db.connect() as conn:
+                conn.execute(
+                    "UPDATE runs SET config_json = ?, max_epochs = ?, status = 'running', updated_at = ? WHERE id = ?",
+                    (json.dumps(cfg, ensure_ascii=False), max_ep, time.time(), run_id),
+                )
+
             self._active_run_id = run_id
             self._pause_event.clear()
             self._stop_event.clear()
@@ -207,6 +221,30 @@ class RunManager:
             )
             self._active_thread.start()
             return self.db.get_run(run_id)  # type: ignore[return-value]
+
+    def delete_run(self, run_id: str) -> dict[str, Any]:
+        import shutil
+
+        with self._lock:
+            if self._active_run_id == run_id:
+                raise RuntimeError("Cannot delete an active run. Stop or pause it first.")
+            removed = self.db.delete_run(run_id)
+            if not removed:
+                raise ValueError(f"Run {run_id} not found")
+            self._log_buffers.pop(run_id, None)
+            run_dir = Path(removed["run_dir"])
+            if run_dir.exists() and run_dir.is_dir():
+                shutil.rmtree(run_dir, ignore_errors=True)
+            return {"deleted": run_id}
+
+    def clear_old_runs(self) -> dict[str, Any]:
+        deleted: list[str] = []
+        for r in self.db.list_runs():
+            if r["id"] == self._active_run_id or r["status"] == "running":
+                continue
+            self.delete_run(r["id"])
+            deleted.append(r["id"])
+        return {"deleted_count": len(deleted), "deleted_ids": deleted}
 
     def _run_worker(self, run_id: str, resume_ckpt: Path | None) -> None:
         run = self.db.get_run(run_id)
