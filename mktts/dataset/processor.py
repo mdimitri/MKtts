@@ -114,6 +114,30 @@ def convert_to_wav(src_audio: Path, dst_wav: Path, sample_rate: int = 22050) -> 
     return float(info.duration)
 
 
+def _snap_to_silence_valley(
+    audio: np.ndarray,
+    sr: int,
+    sample_idx: int,
+    search_sec: float = 0.16,
+) -> int:
+    """Snap a cut boundary to the quietest 20ms energy valley within ±search_sec."""
+    win = int(sr * search_sec)
+    frame = max(1, int(sr * 0.02))
+    lo = max(0, sample_idx - win)
+    hi = min(audio.size - frame, sample_idx + win)
+    if hi <= lo:
+        return max(0, min(audio.size, sample_idx))
+    hop = max(1, frame // 2)
+    best_pos = sample_idx
+    best_e = float("inf")
+    for pos in range(lo, hi, hop):
+        e = float(np.mean(audio[pos : pos + frame] ** 2))
+        if e < best_e:
+            best_e = e
+            best_pos = pos + frame // 2
+    return best_pos
+
+
 def _trim_silence(
     audio: np.ndarray,
     sr: int,
@@ -206,7 +230,13 @@ def process_episode(
     emit("slicing", 45, f"Slicing {len(utterances)} candidate clips...")
     full_audio, file_sr = sf.read(str(full_wav_path), dtype="float32")
     clips_dir = paths["processed"] / "clips" / episode_id
+    if clips_dir.exists():
+        shutil.rmtree(clips_dir, ignore_errors=True)
     clips_dir.mkdir(parents=True, exist_ok=True)
+    mel_cache_dir = paths["processed"] / "mels_vocos24k"
+    if mel_cache_dir.exists():
+        for old_mel in mel_cache_dir.glob(f"{episode_id}_*.pt"):
+            old_mel.unlink(missing_ok=True)
 
     # Peak normalize full audio gently to -1 dBFS target
     peak = float(np.max(np.abs(full_audio)) + 1e-9)
@@ -218,8 +248,10 @@ def process_episode(
     total_utts = max(1, len(utterances))
 
     for idx, utt in enumerate(utterances):
-        start_sample = max(0, int(utt.start_sec * file_sr))
-        end_sample = min(full_audio.size, int(utt.end_sec * file_sr))
+        raw_start = max(0, int(utt.start_sec * file_sr))
+        raw_end = min(full_audio.size, int(utt.end_sec * file_sr))
+        start_sample = _snap_to_silence_valley(full_audio, file_sr, raw_start, search_sec=0.14)
+        end_sample = _snap_to_silence_valley(full_audio, file_sr, raw_end, search_sec=0.14)
         if end_sample <= start_sample:
             continue
 
