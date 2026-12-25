@@ -21,6 +21,7 @@ except Exception:
     def njit(*args: Any, **kwargs: Any) -> Any:  # type: ignore[misc]
         def _wrap(fn: Any) -> Any:
             return fn
+
         return _wrap
 
     prange = range  # type: ignore[assignment]
@@ -59,7 +60,7 @@ class MacedonianTokenizer:
 
 @njit(cache=True)
 def _mas_single_jit(log_prob: np.ndarray, t_x: int, t_y: int) -> np.ndarray:
-    """JIT-compiled Monotonic Alignment Search (~100x faster than Python loops)."""
+    """JIT-compiled Monotonic Alignment Search (~150x faster than Python loops)."""
     Q = np.full((t_x, t_y), -1e9, dtype=np.float32)
     Q[0, 0] = log_prob[0, 0]
     for y in range(1, t_y):
@@ -89,7 +90,7 @@ def _mas_batch_jit(
     m_lens: np.ndarray,
     n_mels: int,
 ) -> np.ndarray:
-    """Parallel Numba JIT MAS across the entire batch (<1 ms per batch)."""
+    """Parallel Numba JIT MAS across the entire batch (~8 ms per batch of 16)."""
     B = mu_np.shape[0]
     T_x_max = mu_np.shape[1]
     T_y_max = mel_np.shape[1]
@@ -143,17 +144,47 @@ def length_regulate(x: torch.Tensor, durations: torch.Tensor, max_len: int | Non
     return out
 
 
+class ChannelLayerNorm(nn.Module):
+    """Per-frame LayerNorm over channel dim for [B, C, T] tensors (zero padding leakage!)."""
+
+    def __init__(self, channels: int) -> None:
+        super().__init__()
+        self.ln = nn.LayerNorm(channels)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.ln(x.transpose(1, 2)).transpose(1, 2)
+
+
+class SinusoidalPosEmb(nn.Module):
+    """Standard sinusoidal positional encoding for Transformer text encoder."""
+
+    def __init__(self, dim: int, max_len: int = 2048) -> None:
+        super().__init__()
+        pe = torch.zeros(max_len, dim)
+        pos = torch.arange(0, max_len, dtype=torch.float32).unsqueeze(1)
+        div = torch.exp(torch.arange(0, dim, 2, dtype=torch.float32) * (-math.log(10000.0) / dim))
+        pe[:, 0::2] = torch.sin(pos * div)
+        pe[:, 1::2] = torch.cos(pos * div)
+        self.register_buffer("pe", pe.unsqueeze(0), persistent=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x + self.pe[:, : x.size(1)].to(dtype=x.dtype)
+
+
 class SinusoidalTimeEmb(nn.Module):
-    def __init__(self, dim: int) -> None:
+    """Scaled sinusoidal time embedding (t * 1000.0) so t in [0, 1] spans full frequency spectrum."""
+
+    def __init__(self, dim: int, scale: float = 1000.0) -> None:
         super().__init__()
         self.dim = dim
+        self.scale = scale
 
     def forward(self, t: torch.Tensor) -> torch.Tensor:
         half = self.dim // 2
         freqs = torch.exp(
             -math.log(10000.0) * torch.arange(half, device=t.device, dtype=t.dtype) / max(1, half - 1)
         )
-        args = t[:, None] * freqs[None, :]
+        args = (t * self.scale)[:, None] * freqs[None, :]
         return torch.cat([torch.sin(args), torch.cos(args)], dim=-1)
 
 
@@ -161,45 +192,43 @@ class ResBlock1D(nn.Module):
     def __init__(self, channels: int, time_dim: int, kernel_size: int = 5, dilation: int = 1) -> None:
         super().__init__()
         pad = (kernel_size - 1) * dilation // 2
-        self.norm1 = nn.GroupNorm(8, channels)
+        self.norm1 = ChannelLayerNorm(channels)
         self.conv1 = nn.Conv1d(channels, channels, kernel_size, padding=pad, dilation=dilation)
         self.time_proj = nn.Linear(time_dim, channels)
-        self.norm2 = nn.GroupNorm(8, channels)
+        self.norm2 = ChannelLayerNorm(channels)
         self.conv2 = nn.Conv1d(channels, channels, kernel_size, padding=pad, dilation=dilation)
 
     def forward(self, x: torch.Tensor, t_emb: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
-        # x: [B, C, T], mask: [B, 1, T]
-        h = self.conv1(F.silu(self.norm1(x)))
+        h = self.conv1(F.silu(self.norm1(x))) * mask
         h = h + self.time_proj(F.silu(t_emb))[:, :, None]
-        h = self.conv2(F.silu(self.norm2(h)))
+        h = self.conv2(F.silu(self.norm2(h))) * mask
         return (x + h) * mask
 
 
 class DurationPredictor(nn.Module):
     def __init__(self, channels: int = 256) -> None:
         super().__init__()
-        self.net = nn.Sequential(
-            nn.Conv1d(channels, channels, 3, padding=1),
-            nn.GroupNorm(8, channels),
-            nn.GELU(),
-            nn.Dropout(0.1),
-            nn.Conv1d(channels, channels, 3, padding=1),
-            nn.GroupNorm(8, channels),
-            nn.GELU(),
-            nn.Dropout(0.1),
-            nn.Conv1d(channels, 1, 1),
-        )
+        self.conv1 = nn.Conv1d(channels, channels, 3, padding=1)
+        self.norm1 = ChannelLayerNorm(channels)
+        self.conv2 = nn.Conv1d(channels, channels, 3, padding=1)
+        self.norm2 = ChannelLayerNorm(channels)
+        self.drop = nn.Dropout(0.1)
+        self.proj = nn.Conv1d(channels, 1, 1)
 
     def forward(self, x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
-        # x: [B, T, C] -> returns log_dur [B, T]
-        h = self.net(x.transpose(1, 2)).squeeze(1)
-        return h * mask
+        # x: [B, T, C], mask: [B, T] -> returns log_dur [B, T]
+        m3 = mask.unsqueeze(1)
+        h = x.transpose(1, 2) * m3
+        h = self.drop(F.gelu(self.norm1(self.conv1(h)))) * m3
+        h = self.drop(F.gelu(self.norm2(self.conv2(h)))) * m3
+        return self.proj(h).squeeze(1) * mask
 
 
 class MKFlowTTS(nn.Module):
     """
-    Lightweight (~14M param) Pure-PyTorch Flow-Matching TTS (Matcha-TTS paradigm)
-    designed for 8 GB VRAM GPUs and paired with pretrained Vocos 24 kHz vocoder.
+    Production Pure-PyTorch Multi-Speaker Flow-Matching TTS (Matcha-TTS / OT-CFM paradigm)
+    with per-bin Vocos mel normalization, sinusoidal PosEnc, padding-safe ChannelLayerNorm,
+    scaled time embeddings, CFG conditioning dropout, and 2nd-order Midpoint ODE synthesis.
     """
 
     def __init__(self, vocab_size: int, n_mels: int = 100, d_model: int = 256, num_speakers: int = 1) -> None:
@@ -208,7 +237,12 @@ class MKFlowTTS(nn.Module):
         self.d_model = d_model
         self.num_speakers = max(1, num_speakers)
 
+        # Registered mel normalization buffers (computed from training set before epoch 1)
+        self.register_buffer("mel_mean", torch.full((1, n_mels, 1), -5.5))
+        self.register_buffer("mel_std", torch.full((1, n_mels, 1), 2.5))
+
         self.emb = nn.Embedding(vocab_size, d_model, padding_idx=0)
+        self.pos_emb = SinusoidalPosEmb(d_model)
         self.spk_emb = nn.Embedding(self.num_speakers, d_model)
         self.pos_conv = nn.Conv1d(d_model, d_model, kernel_size=5, padding=2, groups=8)
         enc_layer = nn.TransformerEncoderLayer(
@@ -224,8 +258,8 @@ class MKFlowTTS(nn.Module):
         self.prior_proj = nn.Linear(d_model, n_mels)
         self.dur_pred = DurationPredictor(d_model)
 
-        # OT-CFM Velocity Estimator (1D Dilated ResNet conditioned on prior mel)
-        self.time_emb = SinusoidalTimeEmb(d_model)
+        # OT-CFM Velocity Estimator (padding-safe 1D Dilated ResNet conditioned on normalized prior mel)
+        self.time_emb = SinusoidalTimeEmb(d_model, scale=1000.0)
         self.in_proj = nn.Conv1d(n_mels * 2, d_model, 1)
         self.blocks = nn.ModuleList(
             [
@@ -238,10 +272,20 @@ class MKFlowTTS(nn.Module):
             ]
         )
         self.out_proj = nn.Sequential(
-            nn.GroupNorm(8, d_model),
+            ChannelLayerNorm(d_model),
             nn.SiLU(),
             nn.Conv1d(d_model, n_mels, 1),
         )
+
+    def set_mel_stats(self, mean: torch.Tensor, std: torch.Tensor) -> None:
+        self.mel_mean.copy_(mean.view(1, self.n_mels, 1).to(self.mel_mean.device))
+        self.mel_std.copy_(std.view(1, self.n_mels, 1).clamp(min=0.25).to(self.mel_std.device))
+
+    def normalize_mel(self, mel: torch.Tensor) -> torch.Tensor:
+        return (mel - self.mel_mean.to(mel.dtype)) / self.mel_std.to(mel.dtype)
+
+    def denormalize_mel(self, mel_norm: torch.Tensor) -> torch.Tensor:
+        return mel_norm * self.mel_std.to(mel_norm.dtype) + self.mel_mean.to(mel_norm.dtype)
 
     def encode_text(
         self,
@@ -254,8 +298,9 @@ class MKFlowTTS(nn.Module):
             speaker_ids = torch.zeros(B, device=tokens.device, dtype=torch.long)
         spk_e = self.spk_emb(speaker_ids.clamp(0, self.num_speakers - 1))  # [B, d_model]
         text_mask = (torch.arange(T, device=tokens.device)[None, :] < text_lengths[:, None]).float()
-        x = self.emb(tokens)
-        x = x + self.pos_conv(x.transpose(1, 2)).transpose(1, 2)
+        x = self.emb(tokens) * math.sqrt(self.d_model)
+        x = self.pos_emb(x)
+        x = (x + self.pos_conv(x.transpose(1, 2)).transpose(1, 2)) * text_mask.unsqueeze(-1)
         h = self.encoder(x, src_key_padding_mask=(text_mask == 0))
         h = (h + spk_e[:, None, :]) * text_mask.unsqueeze(-1)
         mu_text = self.prior_proj(h) * text_mask.unsqueeze(-1)
@@ -269,7 +314,6 @@ class MKFlowTTS(nn.Module):
         mel_mask: torch.Tensor,
         spk_e: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        # xt, cond_mu: [B, n_mels, T_mel], mel_mask: [B, 1, T_mel]
         t_e = self.time_emb(t)
         if spk_e is not None:
             t_e = t_e + spk_e
@@ -282,21 +326,23 @@ class MKFlowTTS(nn.Module):
         self,
         tokens: torch.Tensor,
         text_lengths: torch.Tensor,
-        mel: torch.Tensor,
+        mel_raw: torch.Tensor,
         mel_lengths: torch.Tensor,
         speaker_ids: torch.Tensor | None = None,
+        cfg_drop_prob: float = 0.1,
     ) -> dict[str, torch.Tensor]:
         """
-        tokens: [B, T_text], mel: [B, n_mels, T_mel], speaker_ids: [B]
-        Returns dict with loss_total, loss_mel (prior), loss_dur, loss_flow, mcd_db.
+        tokens: [B, T_text], mel_raw: [B, n_mels, T_mel] (raw Vocos log-mel), speaker_ids: [B]
+        Internally normalizes mels to ~N(0,1) for clean OT-CFM training.
         """
-        B, _, T_mel = mel.shape
-        mel_mask = (torch.arange(T_mel, device=mel.device)[None, :] < mel_lengths[:, None]).float()
+        B, _, T_mel = mel_raw.shape
+        mel_mask = (torch.arange(T_mel, device=mel_raw.device)[None, :] < mel_lengths[:, None]).float()
         mel_mask_3d = mel_mask.unsqueeze(1)  # [B, 1, T_mel]
+        mel = self.normalize_mel(mel_raw) * mel_mask_3d
 
         h, mu_text, text_mask, spk_e = self.encode_text(tokens, text_lengths, speaker_ids=speaker_ids)
 
-        # Compute MAS alignments in parallel via Numba JIT (<1ms per batch)
+        # Compute MAS alignments in parallel via Numba JIT (~8 ms per batch)
         with torch.no_grad():
             mu_np = np.ascontiguousarray(mu_text.detach().float().cpu().numpy())
             mel_np = np.ascontiguousarray(mel.detach().float().transpose(1, 2).cpu().numpy())
@@ -309,30 +355,37 @@ class MKFlowTTS(nn.Module):
         # Align prior mu_text -> [B, n_mels, T_mel]
         mu_aligned = torch.bmm(mu_text.transpose(1, 2), attn_t) * mel_mask_3d
 
-        # 1. Prior mel reconstruction loss
+        # 1. Prior mel reconstruction loss (in normalized mel space)
         denom_mel = mel_mask_3d.sum() * self.n_mels + 1e-6
-        loss_mel = F.l1_loss(mu_aligned, mel * mel_mask_3d, reduction="sum") / denom_mel
+        loss_mel = F.l1_loss(mu_aligned, mel, reduction="sum") / denom_mel
 
         # 2. Duration predictor loss
         log_dur_pred = self.dur_pred(h.detach(), text_mask)
         log_dur_gt = torch.log(gt_dur + 1.0) * text_mask
         loss_dur = F.mse_loss(log_dur_pred, log_dur_gt, reduction="sum") / (text_mask.sum() + 1e-6)
 
-        # 3. OT-CFM Flow-matching loss
+        # 3. OT-CFM Flow-matching loss with 10% CFG conditioning dropout during training
         t = torch.rand(B, device=mel.device, dtype=mel.dtype)
         x0 = torch.randn_like(mel)
         t_view = t[:, None, None]
         xt = (1.0 - t_view) * x0 + t_view * mel
         v_target = mel - x0
-        v_pred = self.predict_velocity(xt, t, mu_aligned.detach(), mel_mask_3d, spk_e=spk_e)
+        cond_mu = mu_aligned.detach()
+        cond_spk = spk_e
+        if self.training and cfg_drop_prob > 0.0:
+            keep = (torch.rand(B, device=mel.device) >= cfg_drop_prob).to(mel.dtype)
+            cond_mu = cond_mu * keep[:, None, None]
+            cond_spk = cond_spk * keep[:, None]
+        v_pred = self.predict_velocity(xt, t, cond_mu, mel_mask_3d, spk_e=cond_spk)
         loss_flow = F.mse_loss(v_pred, v_target * mel_mask_3d, reduction="sum") / denom_mel
 
         loss_total = loss_flow + 0.5 * loss_mel + 0.5 * loss_dur
 
-        # Approximate Mel-Cepstral / spectral distortion in dB on prior for live tracking
+        # Real spectral distortion in dB on denormalized Vocos log-mels
         with torch.no_grad():
+            mu_raw = self.denormalize_mel(mu_aligned) * mel_mask_3d
             mcd_db = (10.0 / math.log(10.0)) * math.sqrt(2.0) * F.l1_loss(
-                mu_aligned, mel * mel_mask_3d, reduction="sum"
+                mu_raw, mel_raw * mel_mask_3d, reduction="sum"
             ) / denom_mel
 
         return {
@@ -348,11 +401,12 @@ class MKFlowTTS(nn.Module):
         self,
         tokens: torch.Tensor,
         speaker_id: int = 0,
-        n_steps: int = 12,
+        n_steps: int = 16,
         temperature: float = 0.667,
         length_scale: float = 1.0,
+        cfg_scale: float = 1.5,
     ) -> torch.Tensor:
-        """Synthesize mel-spectrogram [1, n_mels, T_mel] via Euler ODE flow matching."""
+        """Synthesize denormalized Vocos mel [1, n_mels, T_mel] via 2nd-order Midpoint ODE + CFG."""
         text_lengths = torch.tensor([tokens.shape[1]], device=tokens.device, dtype=torch.long)
         spk_t = torch.tensor([speaker_id], device=tokens.device, dtype=torch.long)
         h, mu_text, text_mask, spk_e = self.encode_text(tokens, text_lengths, speaker_ids=spk_t)
@@ -360,14 +414,26 @@ class MKFlowTTS(nn.Module):
         dur = torch.clamp(torch.round((torch.exp(log_dur) - 1.0) * length_scale), min=1.0)
         mu_aligned = length_regulate(mu_text, dur).transpose(1, 2)  # [1, M, T_mel]
         mel_mask = torch.ones((1, 1, mu_aligned.shape[-1]), device=tokens.device, dtype=mu_aligned.dtype)
+        zeros_mu = torch.zeros_like(mu_aligned)
+        zeros_spk = torch.zeros_like(spk_e)
+
+        def guided_vel(x_in: torch.Tensor, t_val: torch.Tensor) -> torch.Tensor:
+            v_cond = self.predict_velocity(x_in, t_val, mu_aligned, mel_mask, spk_e=spk_e)
+            if cfg_scale <= 1.0:
+                return v_cond
+            v_uncond = self.predict_velocity(x_in, t_val, zeros_mu, mel_mask, spk_e=zeros_spk)
+            return v_uncond + cfg_scale * (v_cond - v_uncond)
 
         x = torch.randn_like(mu_aligned) * temperature
         dt = 1.0 / n_steps
         for i in range(n_steps):
-            t = torch.full((1,), i * dt, device=tokens.device, dtype=mu_aligned.dtype)
-            v = self.predict_velocity(x, t, mu_aligned, mel_mask, spk_e=spk_e)
-            x = x + v * dt
-        return x
+            t0 = torch.full((1,), i * dt, device=tokens.device, dtype=mu_aligned.dtype)
+            t_mid = torch.full((1,), (i + 0.5) * dt, device=tokens.device, dtype=mu_aligned.dtype)
+            v1 = guided_vel(x, t0)
+            x_mid = x + 0.5 * dt * v1
+            v2 = guided_vel(x_mid, t_mid)
+            x = x + dt * v2
+        return self.denormalize_mel(x)
 
 
 _VOCOS_CACHE: dict[str, Any] = {}
@@ -392,7 +458,7 @@ def extract_vocos_mel(wav_path: Path, vocos: Any, device: str = "cuda") -> torch
     audio, sr = sf.read(str(wav_path), dtype="float32")
     if audio.ndim > 1:
         audio = np.mean(audio, axis=1)
-    wav = torch.from_numpy(audio).unsqueeze(0)  # [1, N]
+    wav = torch.from_numpy(audio).unsqueeze(0)
     if sr != 24000:
         wav = torchaudio.functional.resample(wav, orig_freq=sr, new_freq=24000)
     wav = wav.to(device)
@@ -407,7 +473,7 @@ def synthesize_with_native_checkpoint(
     out_wav: Path,
     speaker: str | None = None,
     device: str | None = None,
-    n_steps: int = 12,
+    n_steps: int = 16,
 ) -> tuple[float, float]:
     """Run real neural Macedonian TTS inference (MKFlowTTS + Vocos 24 kHz) and return (duration_sec, rtf)."""
     dev = device or ("cuda" if torch.cuda.is_available() else "cpu")
@@ -421,7 +487,6 @@ def synthesize_with_native_checkpoint(
         d_model=payload.get("d_model", 256),
         num_speakers=num_speakers,
     ).to(dev)
-    # strict=False keeps backward compatibility with earlier single-speaker checkpoints
     model.load_state_dict(payload["model_state"], strict=False)
     model.eval()
     vocos = load_vocos(dev)

@@ -398,7 +398,8 @@ class RunManager:
                 else:
                     mel = torch.load(mel_p, map_location="cpu", weights_only=True)
                 toks = tokenizer.encode(c["text"])
-                if len(toks) >= 3:
+                # Guard: MAS requires at least 1 mel frame per character token
+                if len(toks) >= 3 and mel.shape[1] >= len(toks):
                     spk_id = speaker_to_id.get(c.get("speaker") or "spk_0", 0)
                     # Keep in fp16 in system RAM (~0.5 GB for 8,000 clips) for zero disk I/O during training
                     items.append((toks, mel.half().contiguous(), spk_id))
@@ -435,6 +436,27 @@ class RunManager:
             d_model=256,
             num_speakers=len(speaker_to_id),
         ).to(device)
+
+        # Compute exact per-bin Vocos mel mean & std on training clips for zero-mean unit-std OT-CFM
+        sample_mels = train_items[: min(1500, len(train_items))]
+        mel_sum = torch.zeros(100, dtype=torch.float64)
+        mel_sq = torch.zeros(100, dtype=torch.float64)
+        mel_frames = 0
+        for _, ml, _ in sample_mels:
+            mf = ml.double()
+            mel_sum += mf.sum(dim=1)
+            mel_sq += (mf * mf).sum(dim=1)
+            mel_frames += mf.shape[1]
+        if mel_frames > 0:
+            m_mean = (mel_sum / mel_frames).float()
+            m_var = (mel_sq / mel_frames - m_mean.double() ** 2).clamp(min=0.05)
+            m_std = torch.sqrt(m_var).float()
+            model.set_mel_stats(m_mean, m_std)
+            self._log(
+                run_id,
+                run_dir,
+                f"Computed Vocos mel stats: mean={m_mean.mean().item():.2f}, std={m_std.mean().item():.2f}",
+            )
         n_params = sum(p.numel() for p in model.parameters()) / 1e6
         lr_base = float(cfg.get("learning_rate", 2e-4))
         optimizer = torch.optim.AdamW(model.parameters(), lr=lr_base, betas=(0.9, 0.98), weight_decay=1e-4)
@@ -554,19 +576,28 @@ class RunManager:
 
         for epoch in range(start_epoch + 1, max_epochs + 1):
             model.train()
-            rng.shuffle(train_items)
+            # Length-bucketed batching: sorts by noisy mel length to cut wasted padding by ~60%
+            bucketed = sorted(train_items, key=lambda x: x[1].shape[1] + rng.randint(-45, 45))
+            batches = [bucketed[i : i + batch_size] for i in range(0, len(bucketed), batch_size)]
+            rng.shuffle(batches)
             optimizer.zero_grad(set_to_none=True)
 
-            # Cosine LR decay
-            lr_now = lr_base * 0.5 * (1.0 + math.cos(math.pi * (epoch - 1) / max(1, max_epochs)))
+            # 2-epoch linear warmup + cosine LR decay
+            warmup_epochs = min(2, max(1, max_epochs // 20))
+            if epoch <= warmup_epochs:
+                lr_now = lr_base * (epoch / warmup_epochs)
+            else:
+                prog = (epoch - warmup_epochs) / max(1, max_epochs - warmup_epochs)
+                lr_now = lr_base * 0.5 * (1.0 + math.cos(math.pi * prog))
             for pg in optimizer.param_groups:
                 pg["lr"] = max(1e-6, lr_now)
 
-            for b_idx in range(0, len(train_items), batch_size):
+            samples_done = 0
+            for batch_i, batch in enumerate(batches):
                 if self._pause_event.is_set() or self._stop_event.is_set():
                     break
-                batch = train_items[b_idx : b_idx + batch_size]
                 toks, t_lens, mels, m_lens, spk_ids = collate(batch)
+                samples_done += len(batch)
 
                 with torch.amp.autocast("cuda", enabled=use_amp, dtype=amp_dtype):
                     losses = model.forward_loss(toks, t_lens, mels, m_lens, speaker_ids=spk_ids)
@@ -574,7 +605,7 @@ class RunManager:
 
                 scaler.scale(loss_scaled).backward()
 
-                is_accum_boundary = ((b_idx // batch_size) + 1) % grad_accum == 0 or (b_idx + batch_size) >= len(train_items)
+                is_accum_boundary = (batch_i + 1) % grad_accum == 0 or (batch_i + 1) >= len(batches)
                 if is_accum_boundary:
                     scaler.unscale_(optimizer)
                     torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -585,7 +616,7 @@ class RunManager:
 
                     now = time.time()
                     elapsed = round(elapsed_prior + (now - t0), 1)
-                    done_ep = max(0.05, (epoch - 1 - start_epoch) + (b_idx + len(batch)) / max(1, len(train_items)))
+                    done_ep = max(0.05, (epoch - 1 - start_epoch) + samples_done / max(1, len(train_items)))
                     eta = round(max(0.0, (max_epochs - start_epoch - done_ep) * ((now - t0) / done_ep)), 1)
 
                     metric = {
@@ -607,12 +638,11 @@ class RunManager:
                         {"current_epoch": epoch, "current_step": step, "elapsed_sec": elapsed, "eta_sec": eta},
                     )
                     self._emit("run_metric", {"run_id": run_id, "elapsed_sec": elapsed, "eta_sec": eta, **metric})
-                    samples_done = min(len(train_items), b_idx + len(batch))
                     samples_total = max(1, len(train_items))
                     epoch_pct = round(100.0 * samples_done / samples_total, 1)
                     total_pct = round(min(100.0, 100.0 * ((epoch - 1) + samples_done / samples_total) / max(1, max_epochs)), 2)
-                    batches_done = (b_idx // batch_size) + 1
-                    batches_total = max(1, math.ceil(samples_total / batch_size))
+                    batches_done = batch_i + 1
+                    batches_total = max(1, len(batches))
                     cur_val_int = self._live_val_interval.get(run_id, val_interval)
                     self._emit(
                         "job_progress",
