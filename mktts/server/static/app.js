@@ -166,9 +166,21 @@
 
     const stage = p.stage || "idle";
     const totPct = Math.max(0, Math.min(100, Number(p.pct || 0)));
-    const epPct = p.epoch_pct !== undefined && p.epoch_pct !== null
+    let epPct = p.epoch_pct !== undefined && p.epoch_pct !== null
       ? Math.max(0, Math.min(100, Number(p.epoch_pct)))
-      : totPct;
+      : null;
+
+    // Fallback: if an older backend instance is still running and omits epoch_pct during training,
+    // derive current-epoch % from total % and total epochs (or Step X/Y in detail)
+    if (epPct === null) {
+      if (stage === "training" && p.total && Number(p.total) > 0) {
+        const epFloat = (totPct / 100) * Number(p.total);
+        const frac = epFloat - Math.floor(epFloat);
+        epPct = Number((frac * 100).toFixed(1));
+      } else {
+        epPct = totPct;
+      }
+    }
     const isError = stage === "error";
     const isDone = stage === "done";
     const isActive = !isError && !isDone && stage !== "idle";

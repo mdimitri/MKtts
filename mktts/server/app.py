@@ -325,11 +325,13 @@ def api_process_all_pending() -> dict[str, Any]:
             ep_id = ep["id"]
 
             def _cb(info: dict[str, Any], idx: int = i, name: str = ep["filename"]) -> None:
-                overall_pct = round(((idx - 1) + float(info.get("pct", 0)) / 100.0) / max(1, total) * 80.0, 1)
+                ep_stage_pct = round(float(info.get("pct", 0)), 1)
+                overall_pct = round(((idx - 1) + ep_stage_pct / 100.0) / max(1, total) * 80.0, 1)
                 payload = {
                     **info,
                     "task": f"Batch Processing ({idx}/{total} episodes)",
                     "pct": overall_pct,
+                    "epoch_pct": ep_stage_pct,
                     "done": idx - 1,
                     "total": total,
                     "remaining": total - idx + 1,
