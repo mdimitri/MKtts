@@ -45,16 +45,19 @@
     return res.json();
   }
 
-  // ---- Tabs ----
-  document.querySelectorAll(".tab-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
-      document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
-      btn.classList.add("active");
-      $("tab-" + btn.dataset.tab).classList.add("active");
-      if (btn.dataset.tab === "compare") refreshCompare();
-      if (btn.dataset.tab === "tester") refreshPreviews();
-    });
+  // ---- Sidebar Navigation ----
+  function switchTab(tabName) {
+    document.querySelectorAll(".nav-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tabName));
+    document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === "tab-" + tabName));
+    if (tabName === "compare") refreshCompare();
+    if (tabName === "tester") refreshPreviews();
+    if (tabName === "charts" && state.selectedRunId) loadRunDetails(state.selectedRunId);
+    if (tabName === "runs") refreshRunsList(state.selectedRunId);
+    // Resize any Chart.js instances inside newly visible panel
+    setTimeout(() => Object.values(state.charts).forEach((ch) => ch && ch.resize && ch.resize()), 40);
+  }
+  document.querySelectorAll(".nav-btn").forEach((btn) => {
+    btn.addEventListener("click", () => switchTab(btn.dataset.tab));
   });
 
   // ---- Canvas Audio Visuals (Waveform + Magma Spectrogram) ----
@@ -420,9 +423,9 @@
     }
   });
 
-  // Rapid curation keyboard shortcuts on Tab 1
+  // Rapid curation keyboard shortcuts on Clip Curator view
   document.addEventListener("keydown", async (e) => {
-    if (!$("tab-dataset").classList.contains("active")) return;
+    if (!$("tab-curator").classList.contains("active")) return;
     const tag = (e.target.tagName || "").toLowerCase();
     if (tag === "input" || tag === "textarea" || tag === "select") return;
     if (!state.visibleClips.length) return;

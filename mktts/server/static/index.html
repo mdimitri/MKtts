@@ -8,450 +8,476 @@
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
 </head>
 <body>
-  <!-- Persistent Hardware & Experiment Telemetry Header -->
-  <header class="topbar">
-    <div class="brand" data-tip="MKtts Scientific Workstation: local trainer, dataset curator, validator, and Macedonian TTS preview lab.">
-      <span class="brand-badge">MK</span>
-      <div>
-        <h1>MKtts Lab</h1>
-        <span class="subtitle" id="git-badge" data-tip="Current Git commit hash of D:\MKtts. Saved automatically with every training run for reproducibility. An asterisk (*) means uncommitted local changes exist.">git: —</span>
+  <div class="app-shell">
+    <!-- Persistent Hardware & Experiment Telemetry Header -->
+    <header class="topbar">
+      <div class="brand" data-tip="MKtts Scientific Workstation: local trainer, dataset curator, validator, and Macedonian TTS preview lab.">
+        <span class="brand-badge">MK</span>
+        <div>
+          <h1>MKtts Lab</h1>
+          <span class="subtitle" id="git-badge" data-tip="Current Git commit hash of D:\MKtts. Saved automatically with every training run for reproducibility. An asterisk (*) means uncommitted local changes exist.">git: —</span>
+        </div>
+      </div>
+
+      <div class="telemetry-strip">
+        <div class="tel-pill" data-tip="Live NVIDIA GPU compute utilization (%). High 80–100% during active CUDA training; near 0% when idle or loading data.">
+          <span class="tel-label">GPU</span>
+          <span class="tel-val" id="tel-gpu">—%</span>
+          <span class="tel-sub" id="tel-gpu-name">Detecting...</span>
+        </div>
+        <div class="tel-pill" data-tip="GPU Video Memory (VRAM) used vs. total (8188 MB on RTX 4070). If this approaches 100%, lower Batch Size or switch Precision to bf16/fp16.">
+          <span class="tel-label">VRAM</span>
+          <span class="tel-val" id="tel-vram">— / — MB</span>
+          <div class="mini-bar"><div id="tel-vram-bar" class="mini-fill"></div></div>
+        </div>
+        <div class="tel-pill" data-tip="Live GPU core temperature (°C) and power draw (Watts). Laptop GPUs typically run 65–85°C under sustained training.">
+          <span class="tel-label">TEMP / PWR</span>
+          <span class="tel-val" id="tel-temp">—°C</span>
+          <span class="tel-sub" id="tel-pwr">— W</span>
+        </div>
+        <div class="tel-pill" data-tip="System CPU utilization (%) and RAM usage. Spikes during FFmpeg audio conversion, mel extraction, and MAS alignment.">
+          <span class="tel-label">CPU</span>
+          <span class="tel-val" id="tel-cpu">—%</span>
+          <span class="tel-sub" id="tel-ram">RAM —</span>
+        </div>
+        <div class="tel-pill active-run-pill" data-tip="Shows whether a training run is currently executing on your GPU. Only one run executes at a time to protect 8 GB VRAM.">
+          <span class="tel-label">ACTIVE RUN</span>
+          <span class="tel-val" id="tel-run-status">Idle</span>
+          <span class="tel-sub" id="tel-run-time">—</span>
+        </div>
+      </div>
+    </header>
+
+    <!-- Persistent Global Progress Dock -->
+    <div class="global-progress-dock" id="global-progress-dock" data-tip="Always-on live progress tracker for episode slicing, ECAPA-TDNN speaker discovery, Vocos mel caching, and GPU training (shows done, remaining, %, elapsed, and ETA).">
+      <div class="gp-top">
+        <div class="gp-left">
+          <span class="gp-dot idle" id="gp-dot"></span>
+          <strong id="gp-task">Idle — Ready</strong>
+          <span class="gp-detail" id="gp-detail">Drop podcasts into D:\MKtts\input\ or start training.</span>
+        </div>
+        <div class="gp-right">
+          <span id="gp-counts" class="gp-mono">—</span>
+          <span id="gp-eta" class="gp-mono">ETA —</span>
+          <strong id="gp-pct" class="gp-pct">0%</strong>
+        </div>
+      </div>
+      <div class="gp-track">
+        <div class="gp-fill" id="gp-fill"></div>
       </div>
     </div>
 
-    <div class="telemetry-strip">
-      <div class="tel-pill" data-tip="Live NVIDIA GPU compute utilization (%). High 80–100% during active CUDA training; near 0% when idle or loading data.">
-        <span class="tel-label">GPU</span>
-        <span class="tel-val" id="tel-gpu">—%</span>
-        <span class="tel-sub" id="tel-gpu-name">Detecting...</span>
-      </div>
-      <div class="tel-pill" data-tip="GPU Video Memory (VRAM) used vs. total (8188 MB on RTX 4070). If this approaches 100%, lower Batch Size or switch Precision to bf16/fp16.">
-        <span class="tel-label">VRAM</span>
-        <span class="tel-val" id="tel-vram">— / — MB</span>
-        <div class="mini-bar"><div id="tel-vram-bar" class="mini-fill"></div></div>
-      </div>
-      <div class="tel-pill" data-tip="Live GPU core temperature (°C) and power draw (Watts). Laptop GPUs typically run 65–85°C under sustained training.">
-        <span class="tel-label">TEMP / PWR</span>
-        <span class="tel-val" id="tel-temp">—°C</span>
-        <span class="tel-sub" id="tel-pwr">— W</span>
-      </div>
-      <div class="tel-pill" data-tip="System CPU utilization (%) and RAM usage. Spikes during FFmpeg audio conversion, mel extraction, and MAS alignment.">
-        <span class="tel-label">CPU</span>
-        <span class="tel-val" id="tel-cpu">—%</span>
-        <span class="tel-sub" id="tel-ram">RAM —</span>
-      </div>
-      <div class="tel-pill active-run-pill" data-tip="Shows whether a training run is currently executing on your GPU. Only one run executes at a time to protect 8 GB VRAM.">
-        <span class="tel-label">ACTIVE RUN</span>
-        <span class="tel-val" id="tel-run-status">Idle</span>
-        <span class="tel-sub" id="tel-run-time">—</span>
-      </div>
-    </div>
-  </header>
+    <!-- Main Sidebar + Zero-Scroll Workspace -->
+    <div class="workspace-body">
+      <aside class="sidebar">
+        <div class="nav-group">
+          <div class="nav-group-label">DATASET</div>
+          <button class="nav-btn active" data-tab="overview" data-tip="Scan D:\MKtts\input\, batch process podcasts, view dataset hours, and inspect duration/speaking-rate distributions.">Podcasts &amp; Stats</button>
+          <button class="nav-btn" data-tab="curator" data-tip="Auto-discover speakers (ECAPA-TDNN), filter clips, listen to audio, inspect spectrograms, edit transcripts, and approve/reject with keyboard shortcuts.">Clip Curator</button>
+        </div>
 
-  <!-- Persistent Global Progress Dock (Always Visible Across All Tabs) -->
-  <div class="global-progress-dock" id="global-progress-dock" data-tip="Always-on live progress tracker for episode slicing, ECAPA-TDNN speaker discovery, Vocos mel caching, and GPU training (shows done, remaining, %, elapsed, and ETA).">
-    <div class="gp-top">
-      <div class="gp-left">
-        <span class="gp-dot idle" id="gp-dot"></span>
-        <strong id="gp-task">Idle — Ready</strong>
-        <span class="gp-detail" id="gp-detail">Drop podcasts into D:\MKtts\input\ or start training.</span>
-      </div>
-      <div class="gp-right">
-        <span id="gp-counts" class="gp-mono">—</span>
-        <span id="gp-eta" class="gp-mono">ETA —</span>
-        <strong id="gp-pct" class="gp-pct">0%</strong>
-      </div>
-    </div>
-    <div class="gp-track">
-      <div class="gp-fill" id="gp-fill"></div>
+        <div class="nav-group">
+          <div class="nav-group-label">TRAINING</div>
+          <button class="nav-btn" data-tab="launch" data-tip="Configure 8 GB VRAM hyperparameters, launch new multi-speaker runs, pause/resume/stop, and watch live training logs.">Launch &amp; Control</button>
+          <button class="nav-btn" data-tab="charts" data-tip="Full-screen live charts for Train/Val Losses, Held-Out MCD & RTF, and GPU/CPU/VRAM/Temp hardware traces.">Live Charts</button>
+          <button class="nav-btn" data-tab="runs" data-tip="View all saved training runs with epochs trained, time spent, best val loss, and Select / Resume / Delete / Clear controls.">Saved Runs</button>
+        </div>
+
+        <div class="nav-group">
+          <div class="nav-group-label">EVALUATION</div>
+          <button class="nav-btn" data-tab="tester" data-tip="Synthesize custom Macedonian sentences in Male or Female voices from any checkpoint and A/B compare against held-out human recordings.">MK Voice Lab</button>
+          <button class="nav-btn" data-tab="compare" data-tip="Overlay held-out validation loss curves across multiple experiments and compare hyperparameters & Git commits.">Compare Runs</button>
+        </div>
+      </aside>
+
+      <main class="workspace-main">
+        <!-- ==================== VIEW 1: PODCASTS & STATS ==================== -->
+        <section id="tab-overview" class="tab-panel active">
+          <div class="grid-4 compact-stats">
+            <div class="stat-card" data-tip="Total duration of approved clips used for training and validation. Aim for 5–10+ hours across voices for strong Macedonian quality.">
+              <span class="stat-k">Approved Audio</span><strong id="st-approved-hrs">0.00 h</strong><small id="st-approved-cnt">0 clips</small>
+            </div>
+            <div class="stat-card" data-tip="Approved clips in Train vs. Held-Out Validation. Val clips are never trained on—they measure true generalization.">
+              <span class="stat-k">Train / Val Split</span><strong id="st-split">0 / 0</strong><small id="st-val-sec">Val: 0s</small>
+            </div>
+            <div class="stat-card" data-tip="Mean length of approved clips. Sweet spot is 3–7 seconds for 8 GB VRAM.">
+              <span class="stat-k">Avg Clip Duration</span><strong id="st-avg-dur">0.0 s</strong><small id="st-rejected-cnt">0 rejected</small>
+            </div>
+            <div class="stat-card" data-tip="Mean Macedonian characters per second. Healthy speech is 10–18 ch/s.">
+              <span class="stat-k">Avg Speaking Rate</span><strong id="st-avg-cps">0.0 ch/s</strong><small>Target: 8–20 ch/s</small>
+            </div>
+          </div>
+
+          <div class="grid-2-wide fill-row">
+            <div class="card flex-card">
+              <div class="card-head">
+                <h2 data-tip="Podcast audio files (.m4a, .mp3, .wav) paired with YouTube captions (.mk.json3 or .mk.srt) found in D:\MKtts\input\.">Input Podcasts (<code>D:\MKtts\input\</code>)</h2>
+                <div class="btn-row">
+                  <button class="btn sm" id="btn-scan-input" data-tip="Re-scans D:\MKtts\input\ for newly added podcast audio and caption files.">Scan Input</button>
+                  <button class="btn sm primary" id="btn-process-all" data-tip="Processes every pending podcast sequentially and automatically runs ECAPA-TDNN speaker discovery when finished.">Process All Pending</button>
+                  <button class="btn sm" id="btn-export-lj" data-tip="Exports approved clips into standard LJSpeech format (processed/ljspeech/).">Export LJSpeech</button>
+                </div>
+              </div>
+              <div id="dataset-progress" class="progress-banner hidden"></div>
+              <div class="table-wrap fill-scroll">
+                <table>
+                  <thead>
+                    <tr>
+                      <th data-tip="Audio filename discovered in input/.">Episode</th>
+                      <th data-tip="Matched subtitle format (json3 = exact per-word timing).">Caps</th>
+                      <th data-tip="Total audio length of the raw podcast episode.">Dur</th>
+                      <th data-tip="Number of utterances sliced from this episode.">Clips</th>
+                      <th data-tip="discovered / processing / processed.">Status</th>
+                      <th data-tip="Slice and clean this single episode.">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody id="episodes-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+
+            <div class="card flex-card">
+              <div class="card-head">
+                <h2 data-tip="Statistical distributions of your approved dataset.">Dataset Distributions</h2>
+              </div>
+              <div class="charts-stack fill-col">
+                <div class="chart-box-flex" data-tip="Histogram of approved clip durations in seconds."><canvas id="chart-dur-hist"></canvas></div>
+                <div class="chart-box-flex" data-tip="Histogram of speaking rate (characters/second)."><canvas id="chart-cps-hist"></canvas></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== VIEW 2: CLIP CURATOR ==================== -->
+        <section id="tab-curator" class="tab-panel">
+          <div class="card flex-card fill-row">
+            <div class="card-head">
+              <h2 data-tip="Browse, listen to, and curate clips. Changes take effect on your next training run.">Clip Inspector &amp; Voice Curator</h2>
+              <div class="filter-row">
+                <select id="flt-status" data-tip="Filter clips by curation status.">
+                  <option value="all">All Status</option>
+                  <option value="approved" selected>Approved</option>
+                  <option value="rejected">Rejected</option>
+                </select>
+                <select id="flt-split" data-tip="Filter by Train vs Held-Out Val split.">
+                  <option value="all">All Splits</option>
+                  <option value="train">Train</option>
+                  <option value="val">Held-Out Val</option>
+                </select>
+                <select id="flt-speaker" data-tip="Filter by discovered speaker (spk_01_F = Female, spk_02_M = Male).">
+                  <option value="all">All Speakers</option>
+                </select>
+                <input type="text" id="flt-search" placeholder="Search Macedonian transcript..." data-tip="Substring search across Macedonian Cyrillic transcripts." />
+                <button class="btn sm" id="btn-refresh-clips" data-tip="Apply filters.">Filter</button>
+              </div>
+            </div>
+
+            <div class="speaker-bar">
+              <span class="muted" data-tip="Zero-input ECAPA-TDNN neural speaker discovery links recurring hosts across all podcasts and separates male/female guests.">Voice Discovery:</span>
+              <button class="btn sm primary" id="btn-auto-spk" data-tip="Runs SpeechBrain ECAPA-TDNN across all episodes: detects speakers per episode, links recurring hosts across podcasts, and labels voices with gender (spk_01_F, spk_02_M).">Auto-Discover &amp; Link Speakers</button>
+              <select id="spk-k" data-tip="Manual fixed-K fallback.">
+                <option value="2" selected>2 spk</option>
+                <option value="3">3 spk</option>
+                <option value="4">4 spk</option>
+              </select>
+              <button class="btn sm" id="btn-cluster-spk" data-tip="Manual fixed-K clustering across all clips.">Manual Cluster</button>
+              <button class="btn sm warn" id="btn-keep-spk" data-tip="Optional single-speaker mode: keeps only the selected speaker and rejects others. Leave all approved for Multi-Speaker Male/Female TTS.">Keep Only Selected</button>
+              <span class="muted" style="margin-left:auto" data-tip="Click a clip row, then use keyboard shortcuts outside text boxes.">Keys: <code>A</code> Approve · <code>R</code> Reject · <code>↑/↓</code> Nav</span>
+            </div>
+
+            <div class="inspector-layout fill-row">
+              <div class="table-wrap fill-scroll">
+                <table>
+                  <thead>
+                    <tr>
+                      <th data-tip="Clip ID.">ID</th>
+                      <th data-tip="Duration (s).">Dur</th>
+                      <th data-tip="Characters per second.">Ch/s</th>
+                      <th data-tip="RMS loudness (dBFS).">RMS</th>
+                      <th data-tip="Train or Held-Out Val split.">Split</th>
+                      <th data-tip="Approved or Rejected.">Status</th>
+                      <th data-tip="Macedonian Cyrillic transcript.">Transcript (MK)</th>
+                    </tr>
+                  </thead>
+                  <tbody id="clips-tbody"></tbody>
+                </table>
+              </div>
+
+              <div class="clip-detail fill-scroll" id="clip-detail">
+                <h3>Selected Clip</h3>
+                <audio id="clip-audio" controls class="full-audio" data-tip="Play the sliced 24 kHz WAV clip."></audio>
+                <div class="viz-group">
+                  <label data-tip="Amplitude envelope over time.">Waveform</label>
+                  <canvas id="clip-wave" width="460" height="64"></canvas>
+                  <label data-tip="Log-magnitude spectrogram: crisp horizontal bands = voiced speech.">Log-Spectrogram</label>
+                  <canvas id="clip-spec" width="460" height="96"></canvas>
+                </div>
+                <label data-tip="Edit Macedonian Cyrillic transcript if needed.">Macedonian Transcript</label>
+                <textarea id="clip-edit-text" rows="2"></textarea>
+                <div class="btn-row">
+                  <select id="clip-edit-split" data-tip="Assign clip to train or held-out val.">
+                    <option value="train">train</option>
+                    <option value="val">val</option>
+                  </select>
+                  <button class="btn sm success" id="btn-clip-approve" data-tip="Save edits and approve clip for training.">Approve</button>
+                  <button class="btn sm danger" id="btn-clip-reject" data-tip="Exclude clip from training.">Reject</button>
+                  <button class="btn sm" id="btn-match-voice" data-tip="Approve all clips matching this voiceprint across all podcasts and reject other speakers.">Match Voice</button>
+                </div>
+                <small class="muted" id="clip-meta-line">Click any row on the left to inspect.</small>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== VIEW 3: LAUNCH & CONTROL ==================== -->
+        <section id="tab-launch" class="tab-panel">
+          <div class="grid-train-top fill-row">
+            <div class="card flex-card">
+              <div class="card-head">
+                <h2 data-tip="Configure and launch a traceable multi-speaker experiment.">Launch New Experiment</h2>
+                <span class="badge" id="runner-env-badge" data-tip="PyTorch CUDA + Vocos readiness.">Checking runners...</span>
+              </div>
+              <form id="run-form" class="form-grid fill-scroll">
+                <label data-tip="Human-readable label for this experiment.">Run Name
+                  <input type="text" id="run-name" placeholder="mk_multi_v1" />
+                </label>
+                <label data-tip="TTS architecture. MKFlow-TTS + Vocos 24kHz is native pure-PyTorch multi-speaker CUDA.">Architecture
+                  <select id="run-arch">
+                    <option value="mkflow" selected>MKFlow-TTS + Vocos 24kHz (Native GPU)</option>
+                    <option value="piper">Piper (VITS — External CLI)</option>
+                    <option value="matcha">Matcha-TTS (External CLI)</option>
+                  </select>
+                </label>
+                <label data-tip="Auto runs real GPU training when CUDA is ready.">Execution Mode
+                  <select id="run-mode">
+                    <option value="auto">Auto (Real GPU if ready)</option>
+                    <option value="calibration">Calibration / Dry-Run</option>
+                    <option value="real">Real GPU Training</option>
+                  </select>
+                </label>
+                <label data-tip="bf16 is native on RTX 4070: cuts VRAM ~40% with full stability.">Precision (8GB RTX 4070)
+                  <select id="run-precision">
+                    <option value="bf16" selected>bf16 (Ada Native)</option>
+                    <option value="fp16">fp16</option>
+                    <option value="fp32">fp32</option>
+                  </select>
+                </label>
+                <label data-tip="Clips per GPU micro-step. Lower to 4 if you hit VRAM OOM.">Batch Size
+                  <input type="number" id="run-batch" value="6" min="1" max="64" />
+                </label>
+                <label data-tip="Effective batch size = Batch Size × Grad Accum with zero extra VRAM.">Grad Accum
+                  <input type="number" id="run-accum" value="4" min="1" max="32" />
+                </label>
+                <label data-tip="Initial AdamW learning rate (cosine decayed).">Learning Rate
+                  <input type="number" id="run-lr" value="0.0002" step="0.00005" />
+                </label>
+                <label data-tip="Total full passes over training clips (150–300 recommended for natural speech).">Max Epochs
+                  <input type="number" id="run-epochs" value="150" min="1" max="2000" />
+                </label>
+                <label data-tip="Run held-out validation, save checkpoint, and generate MK previews every N epochs.">Val Interval (ep)
+                  <input type="number" id="run-val-int" value="5" min="1" max="100" />
+                </label>
+                <label data-tip="Random seed for reproducible experiments.">Seed
+                  <input type="number" id="run-seed" value="42" />
+                </label>
+                <label class="span-2" data-tip="Optional .pt checkpoint path to warm-start / continue from.">Warm-Start Checkpoint (optional)
+                  <input type="text" id="run-warm" placeholder="Leave blank for from-scratch, or path to .pt" />
+                </label>
+                <label class="span-2" data-tip="Experiment hypothesis saved in SQLite & JSON report.">Experiment Notes / Hypothesis
+                  <input type="text" id="run-notes" placeholder="e.g. 14 podcasts multi-speaker bf16 baseline" />
+                </label>
+                <div class="span-2 btn-row">
+                  <button type="submit" class="btn primary" data-tip="Snapshot config & Git commit, cache Vocos mels, and start GPU training.">Start Training Run</button>
+                </div>
+              </form>
+            </div>
+
+            <div class="card flex-card">
+              <div class="card-head">
+                <h2 data-tip="Control active run (Pause/Resume/Stop) and watch live logs.">Active / Selected Run Control</h2>
+                <select id="sel-run-view" data-tip="Select which run is inspected here and in Live Charts."></select>
+              </div>
+              <div class="run-control-box fill-col">
+                <div class="run-meta-grid">
+                  <div data-tip="Current run status."><span>Status</span><strong id="rc-status">—</strong></div>
+                  <div data-tip="Current epoch / max epochs and optimizer steps."><span>Epoch / Step</span><strong id="rc-progress">—</strong></div>
+                  <div data-tip="Lowest held-out validation loss."><span>Best Val Loss</span><strong id="rc-best-val">—</strong></div>
+                  <div data-tip="Elapsed time and ETA remaining."><span>Elapsed / ETA</span><strong id="rc-time">—</strong></div>
+                  <div data-tip="Git commit hash at run start."><span>Git Commit</span><strong id="rc-git">—</strong></div>
+                  <div data-tip="Architecture & mode."><span>Arch / Mode</span><strong id="rc-arch">—</strong></div>
+                </div>
+                <div class="run-progress-bar" data-tip="Epoch completion progress.">
+                  <div id="rc-progress-fill" class="run-progress-fill"></div>
+                </div>
+                <div class="btn-row">
+                  <button class="btn sm warn" id="btn-run-pause" data-tip="Pause cleanly after current batch and save full .pt checkpoint.">Pause (Save Ckpt)</button>
+                  <button class="btn sm success" id="btn-run-resume" data-tip="Resume from latest saved checkpoint and optimizer state.">Resume</button>
+                  <button class="btn sm danger" id="btn-run-stop" data-tip="Stop active run and save checkpoint.">Stop</button>
+                  <a class="btn sm" id="btn-run-report" href="#" target="_blank" data-tip="Download full JSON experiment report.">Export JSON</a>
+                </div>
+                <div class="log-box fill-scroll" id="run-logs" data-tip="Live streaming training log."></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== VIEW 4: LIVE CHARTS ==================== -->
+        <section id="tab-charts" class="tab-panel">
+          <div class="charts-dashboard-grid fill-row">
+            <div class="card flex-card">
+              <div class="card-head">
+                <h2 data-tip="Train Total, Mel, Duration, Flow, and Held-Out Val loss over steps (lower = better).">Training &amp; Validation Losses</h2>
+              </div>
+              <div class="chart-box-flex"><canvas id="chart-losses"></canvas></div>
+            </div>
+            <div class="card flex-card">
+              <div class="card-head">
+                <h2 data-tip="Held-out Mel-Cepstral Distortion (dB ↓) and Real-Time Factor (RTF ↓, <1.0 = real-time).">Held-Out Quality (MCD dB &amp; RTF)</h2>
+              </div>
+              <div class="chart-box-flex"><canvas id="chart-quality"></canvas></div>
+            </div>
+            <div class="card flex-card span-2">
+              <div class="card-head">
+                <h2 data-tip="GPU %, CPU %, GPU Temp °C, and VRAM trace recorded during this run.">Live Hardware Trace (GPU %, VRAM, Temp °C, CPU %)</h2>
+              </div>
+              <div class="chart-box-flex"><canvas id="chart-telemetry"></canvas></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== VIEW 5: SAVED RUNS ==================== -->
+        <section id="tab-runs" class="tab-panel">
+          <div class="card flex-card fill-row">
+            <div class="card-head">
+              <h2 data-tip="All saved training runs with epochs trained, time spent, and Select / Resume / Delete controls.">Saved Runs History</h2>
+              <div class="btn-row">
+                <button class="btn sm" id="btn-runs-refresh" data-tip="Reload saved runs.">Refresh Runs</button>
+                <button class="btn sm danger" id="btn-runs-clear-all" data-tip="Permanently delete all non-running old runs from SQLite and disk.">Clear Old Runs</button>
+              </div>
+            </div>
+            <div class="table-wrap fill-scroll">
+              <table>
+                <thead>
+                  <tr>
+                    <th data-tip="Experiment name and run ID.">Run Name</th>
+                    <th data-tip="Run status.">Status</th>
+                    <th data-tip="Epochs trained out of Max Epochs + total steps.">Epochs Trained</th>
+                    <th data-tip="Total active GPU time spent.">Time Spent</th>
+                    <th data-tip="Lowest held-out validation loss.">Best Val</th>
+                    <th data-tip="Architecture & mode.">Arch / Mode</th>
+                    <th data-tip="Creation timestamp.">Created</th>
+                    <th data-tip="Select to inspect, Resume from checkpoint, or Delete.">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="runs-history-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== VIEW 6: MK VOICE LAB ==================== -->
+        <section id="tab-tester" class="tab-panel">
+          <div class="grid-2 fill-row">
+            <div class="card flex-card">
+              <div class="card-head">
+                <h2 data-tip="Synthesize Macedonian text in Male or Female voices from any saved checkpoint.">Synthesize Macedonian Test Sentence</h2>
+              </div>
+              <div class="form-stack fill-scroll">
+                <div class="form-grid">
+                  <label data-tip="Select saved .pt checkpoint (★BEST = lowest val loss).">Checkpoint
+                    <select id="tester-ckpt"></select>
+                  </label>
+                  <label data-tip="Choose Male (_M) or Female (_F) voice learned by this checkpoint.">Voice / Speaker
+                    <select id="tester-speaker"></select>
+                  </label>
+                </div>
+                <label data-tip="Phonetically balanced Macedonian test sentences.">Preset MK Sentences
+                  <select id="tester-presets"></select>
+                </label>
+                <label data-tip="Custom Macedonian Cyrillic text to synthesize.">Custom Macedonian Text (Cyrillic)
+                  <textarea id="tester-text" rows="2" placeholder="Внесете македонска реченица..."></textarea>
+                </label>
+                <div class="btn-row">
+                  <button class="btn sm primary" id="btn-synthesize" data-tip="Synthesize with selected checkpoint & voice.">Synthesize Preview</button>
+                  <button class="btn sm" id="btn-val-batch" data-tip="Synthesize held-out val clip and load real human reference for A/B comparison.">Run Held-Out Val A/B</button>
+                  <select id="tester-val-clip" style="flex:1;min-width:160px" data-tip="Held-out validation clip for A/B comparison."></select>
+                </div>
+
+                <div class="preview-player-box">
+                  <audio id="tester-audio" controls class="full-audio"></audio>
+                  <div id="tester-ref-box" class="ref-audio-box hidden" data-tip="Original human recording from held-out validation set.">
+                    <span class="muted">Ground-Truth Human Reference (<code id="tester-ref-id"></code>):</span>
+                    <audio id="tester-ref-audio" controls class="full-audio"></audio>
+                  </div>
+                  <div class="muted" id="tester-metrics">RTF: — | Duration: — | MCD: —</div>
+                  <canvas id="tester-wave" width="520" height="58"></canvas>
+                  <canvas id="tester-spec" width="520" height="90"></canvas>
+                </div>
+              </div>
+            </div>
+
+            <div class="card flex-card">
+              <div class="card-head">
+                <h2 data-tip="History of all automatic validation and manual Macedonian previews.">Saved Previews &amp; Checkpoint Progression</h2>
+              </div>
+              <div class="table-wrap fill-scroll">
+                <table>
+                  <thead>
+                    <tr>
+                      <th data-tip="Preview kind / speaker.">Kind</th>
+                      <th data-tip="Checkpoint ID.">Checkpoint</th>
+                      <th data-tip="Real-Time Factor (<1.0 = faster than real time).">RTF</th>
+                      <th data-tip="Validation MCD (dB ↓).">MCD</th>
+                      <th data-tip="Macedonian text.">Text (MK)</th>
+                      <th data-tip="Play preview.">Play</th>
+                    </tr>
+                  </thead>
+                  <tbody id="previews-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== VIEW 7: COMPARE RUNS ==================== -->
+        <section id="tab-compare" class="tab-panel">
+          <div class="compare-layout fill-row">
+            <div class="card flex-card">
+              <div class="card-head">
+                <h2 data-tip="Check runs to overlay their held-out validation loss curves below.">All Saved Experiments</h2>
+                <button class="btn sm" id="btn-refresh-compare" data-tip="Refresh comparison.">Refresh</button>
+              </div>
+              <div class="table-wrap fill-scroll">
+                <table>
+                  <thead>
+                    <tr>
+                      <th data-tip="Overlay curve in chart.">Overlay</th>
+                      <th>Run Name</th>
+                      <th>Arch/Mode</th>
+                      <th>Status</th>
+                      <th>Epochs</th>
+                      <th>Best Val</th>
+                      <th>Elapsed</th>
+                      <th>Git</th>
+                      <th>Notes</th>
+                    </tr>
+                  </thead>
+                  <tbody id="compare-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+
+            <div class="card flex-card">
+              <div class="card-head">
+                <h2 data-tip="Overlaid held-out validation loss vs epoch.">Multi-Run Validation Loss Comparison</h2>
+              </div>
+              <div class="chart-box-flex"><canvas id="chart-compare"></canvas></div>
+            </div>
+          </div>
+        </section>
+      </main>
     </div>
   </div>
-
-  <!-- Main Navigation Tabs -->
-  <nav class="tabs">
-    <button class="tab-btn active" data-tab="dataset" data-tip="Scan input podcasts, slice audio with captions, inspect waveforms/spectrograms, edit Macedonian transcripts, and approve/reject clips.">1. Dataset &amp; Curation</button>
-    <button class="tab-btn" data-tab="training" data-tip="Configure hyperparameters, launch/pause/resume/stop GPU training runs, and monitor live loss, quality, and hardware curves.">2. Training &amp; Telemetry</button>
-    <button class="tab-btn" data-tab="tester" data-tip="Synthesize custom Macedonian sentences or held-out validation clips with any saved checkpoint to hear real progress and measure RTF.">3. MK Quality &amp; Validation Lab</button>
-    <button class="tab-btn" data-tab="compare" data-tip="Compare validation loss curves, hyperparameters, Git commits, and notes across all saved experiments.">4. Experiment Compare</button>
-  </nav>
-
-  <main class="container">
-    <!-- ==================== TAB 1: DATASET ==================== -->
-    <section id="tab-dataset" class="tab-panel active">
-      <div class="grid-4">
-        <div class="stat-card" data-tip="Total duration of approved clips that will be used for training and validation. Aim for 5–10+ hours for strong single-speaker quality.">
-          <span class="stat-k">Approved Audio</span><strong id="st-approved-hrs">0.00 h</strong><small id="st-approved-cnt">0 clips</small>
-        </div>
-        <div class="stat-card" data-tip="Number of approved clips in Train vs. Held-Out Validation. Val clips are never trained on—they measure true generalization and overfitting.">
-          <span class="stat-k">Train / Val Split</span><strong id="st-split">0 / 0</strong><small id="st-val-sec">Val: 0s</small>
-        </div>
-        <div class="stat-card" data-tip="Mean length of approved audio clips. Sweet spot is 4–7 seconds; clips >10s use much more VRAM on an 8 GB GPU.">
-          <span class="stat-k">Avg Clip Duration</span><strong id="st-avg-dur">0.0 s</strong><small id="st-rejected-cnt">0 rejected</small>
-        </div>
-        <div class="stat-card" data-tip="Mean Macedonian characters per second. Normal speech is 10–18 ch/s. Extreme values usually mean bad captions, long silences, or music.">
-          <span class="stat-k">Avg Speaking Rate</span><strong id="st-avg-cps">0.0 ch/s</strong><small>Target: 8–20 ch/s</small>
-        </div>
-      </div>
-
-      <div class="grid-2-wide">
-        <div class="card">
-          <div class="card-head">
-            <h2 data-tip="Podcast audio files (.m4a, .mp3, .wav) paired with YouTube captions (.json3 or .mk.srt) found in D:\MKtts\input\ (and legacy dataset/).">Input Podcasts (<code>D:\MKtts\input\</code>)</h2>
-            <div class="btn-row">
-              <button class="btn" id="btn-scan-input" data-tip="Re-scans D:\MKtts\input\ and D:\MKtts\dataset\ for newly added podcast audio and caption files without overwriting existing clips.">Scan Input Folder</button>
-              <button class="btn" id="btn-process-all" data-tip="Queues and processes every discovered podcast episode that has captions and hasn't been sliced yet.">Process All Pending</button>
-              <button class="btn primary" id="btn-export-lj" data-tip="Writes all approved clips into standard LJSpeech format (processed/ljspeech/wavs/ + metadata_train.csv + metadata_val.csv) for external trainers like Piper/Matcha.">Export LJSpeech</button>
-            </div>
-          </div>
-          <div id="dataset-progress" class="progress-banner hidden"></div>
-          <div class="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th data-tip="Audio filename discovered in input/ or dataset/.">Episode</th>
-                  <th data-tip="Matched subtitle format. json3 provides exact word-level timing; srt/vtt uses rolling cue merging.">Captions</th>
-                  <th data-tip="Total audio length of the raw podcast episode.">Duration</th>
-                  <th data-tip="Number of 2–10s utterances sliced from this episode.">Clips</th>
-                  <th data-tip="discovered = not sliced yet; processing = converting/slicing; processed = ready for curation & training.">Status</th>
-                  <th data-tip="Converts audio to 24 kHz mono WAV, cleans captions, slices clips, trims silence, flags outliers, and assigns train/val splits.">Action</th>
-                </tr>
-              </thead>
-              <tbody id="episodes-tbody"></tbody>
-            </table>
-          </div>
-        </div>
-
-        <div class="card">
-          <div class="card-head">
-            <h2 data-tip="Statistical distributions of your approved dataset. Look for tight bell curves—long tails often indicate noisy or misaligned clips.">Dataset Distributions</h2>
-          </div>
-          <div class="charts-stack">
-            <div class="chart-box-sm" data-tip="Histogram of approved clip lengths in seconds. Very short (<2s) or very long (>10s) clips are automatically flagged during processing."><canvas id="chart-dur-hist"></canvas></div>
-            <div class="chart-box-sm" data-tip="Histogram of speaking rate (characters/second). Outliers on the far left or right usually signal transcript-audio mismatches."><canvas id="chart-cps-hist"></canvas></div>
-          </div>
-        </div>
-      </div>
-
-      <div class="card">
-        <div class="card-head">
-          <h2 data-tip="Browse, listen to, and curate individual training clips. Changes take effect on your next training run or LJSpeech export.">Clip Inspector &amp; Curator</h2>
-          <div class="filter-row">
-            <select id="flt-status" data-tip="Filter clips by curation status: Approved (included in training), Rejected (excluded from training), or All.">
-              <option value="all">All Status</option>
-              <option value="approved" selected>Approved</option>
-              <option value="rejected">Rejected</option>
-            </select>
-            <select id="flt-split" data-tip="Filter by dataset split: Train (used to update model weights) or Held-Out Val (used only to measure validation loss & quality).">
-              <option value="all">All Splits</option>
-              <option value="train">Train</option>
-              <option value="val">Held-Out Val</option>
-            </select>
-            <select id="flt-speaker" data-tip="Filter clips by clustered speaker ID (spk_0 is the dominant speaker by total audio duration).">
-              <option value="all">All Speakers</option>
-            </select>
-            <input type="text" id="flt-search" placeholder="Search Macedonian transcript..." data-tip="Substring search across Macedonian Cyrillic transcripts (e.g. search for numbers, English words, or specific phonemes)." />
-            <button class="btn" id="btn-refresh-clips" data-tip="Apply the selected status, split, speaker, and text search filters to the clip table.">Filter</button>
-          </div>
-        </div>
-
-        <div class="speaker-bar">
-          <span class="muted" data-tip="Automatically discovers speakers inside each podcast (no manual K needed) and merges recurring voices (like the host) across multiple podcasts for multi-speaker Male/Female TTS.">Voice Discovery:</span>
-          <button class="btn sm primary" id="btn-auto-spk" data-tip="Zero-input 2-stage clustering: detects speakers per episode, links recurring hosts across all podcasts, and labels voices with pitch-estimated gender (spk_01_F, spk_02_M, ...).">Auto-Discover &amp; Link Speakers</button>
-          <select id="spk-k" data-tip="Manual fixed-K fallback (only needed if you want to override automatic per-episode speaker discovery).">
-            <option value="2" selected>2 speakers</option>
-            <option value="3">3 speakers</option>
-            <option value="4">4 speakers</option>
-          </select>
-          <button class="btn sm" id="btn-cluster-spk" data-tip="Manual fixed-K clustering across all clips.">Manual Cluster</button>
-          <button class="btn sm warn" id="btn-keep-spk" data-tip="Optional single-speaker mode: keeps only the speaker selected in the Speaker filter and rejects all others. Leave all approved for Multi-Speaker Male/Female TTS.">Keep Only Selected</button>
-          <span class="muted" style="margin-left:auto" data-tip="Click a clip row, then use keyboard shortcuts outside text boxes for rapid curation.">Shortcuts: <code>A</code> Approve+Next · <code>R</code> Reject+Next · <code>↑/↓</code> Navigate</span>
-        </div>
-
-        <div class="inspector-layout">
-          <div class="table-wrap clips-table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th data-tip="Unique clip identifier (episode hash + sequence index).">ID</th>
-                  <th data-tip="Trimmed audio duration in seconds.">Dur</th>
-                  <th data-tip="Characters per second (transcript length ÷ duration). Healthy Macedonian speech is ~10–18 ch/s.">Ch/s</th>
-                  <th data-tip="Root-Mean-Square loudness in dBFS. Values below -40 dB are usually near-silent or distant mic clips.">RMS</th>
-                  <th data-tip="train = used for gradient updates; val = held out for unbiased validation.">Split</th>
-                  <th data-tip="approved = included in training; rejected = excluded.">Status</th>
-                  <th data-tip="Cleaned Macedonian Cyrillic transcript paired with this audio clip.">Transcript (MK)</th>
-                </tr>
-              </thead>
-              <tbody id="clips-tbody"></tbody>
-            </table>
-          </div>
-
-          <div class="clip-detail" id="clip-detail">
-            <h3>Select a clip to inspect</h3>
-            <p class="muted">Play audio, inspect waveform &amp; spectrogram, edit Macedonian Cyrillic transcript, approve/reject, or move to held-out validation.</p>
-            <audio id="clip-audio" controls class="full-audio" data-tip="Listen to the exact sliced 24 kHz WAV clip to verify audio clarity, single speaker, and caption accuracy."></audio>
-            <div class="viz-group">
-              <label data-tip="Amplitude envelope over time. Check for clipping (flat tops), long dead silences, or cut-off words at the edges.">Waveform</label>
-              <canvas id="clip-wave" width="460" height="72" data-tip="Audio waveform amplitude envelope (min/max peaks)."></canvas>
-              <label data-tip="Time-frequency energy map (low pitch at bottom, high harmonics/sibilants at top). Clean speech shows crisp horizontal harmonic bands; background noise looks hazy.">Log-Spectrogram</label>
-              <canvas id="clip-spec" width="460" height="110" data-tip="Log-magnitude spectrogram: horizontal bands = voiced speech harmonics; vertical streaks = consonants/plosives; uniform haze = background noise."></canvas>
-            </div>
-            <label data-tip="Edit the Macedonian Cyrillic transcript if YouTube captions missed a word or punctuation. Automatically recalculates chars/sec on save.">Macedonian Transcript</label>
-            <textarea id="clip-edit-text" rows="3" data-tip="Exact spoken text in Macedonian Cyrillic. Write out numbers as spoken words and keep punctuation (. , ?) for natural pauses."></textarea>
-            <div class="btn-row">
-              <select id="clip-edit-split" data-tip="Change whether this clip belongs to the Training set or the Held-Out Validation set.">
-                <option value="train">train</option>
-                <option value="val">val (held-out)</option>
-              </select>
-              <button class="btn success" id="btn-clip-approve" data-tip="Saves your transcript/split edits and marks this clip Approved so it is included in training.">Approve &amp; Save</button>
-              <button class="btn danger" id="btn-clip-reject" data-tip="Marks this clip Rejected (e.g., crosstalk, music, guest speaker, or bad audio) so the trainer skips it.">Reject</button>
-              <button class="btn" id="btn-match-voice" data-tip="Uses this clip as your target voiceprint and automatically approves matching clips across ALL podcasts while rejecting guests/other speakers.">Match This Voice (All Podcasts)</button>
-            </div>
-            <small class="muted" id="clip-meta-line"></small>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- ==================== TAB 2: TRAINING ==================== -->
-    <section id="tab-training" class="tab-panel">
-      <div class="grid-train-top">
-        <div class="card">
-          <div class="card-head">
-            <h2 data-tip="Configure and start a new traceable experiment. Every run saves a config_snapshot.yaml, Git commit hash, logs, and checkpoints under runs/.">Launch New Experiment</h2>
-            <span class="badge" id="runner-env-badge" data-tip="Shows whether PyTorch CUDA and the neural vocoder are detected and ready for real GPU training on your machine.">Checking runners...</span>
-          </div>
-          <form id="run-form" class="form-grid">
-            <label data-tip="Human-readable label for this experiment (e.g. mk_solo_bf16_v1). Leave blank to auto-generate a timestamped ID.">Run Name
-              <input type="text" id="run-name" placeholder="mk_flow_v1" data-tip="Optional custom name for easy identification in the Experiment Compare tab." />
-            </label>
-            <label data-tip="TTS model backend to train. MKFlow-TTS + Vocos 24kHz is built-in pure PyTorch CUDA; Piper and Matcha-TTS invoke external CLI trainers if installed.">Architecture
-              <select id="run-arch" data-tip="Changes the neural TTS model architecture. MKFlow-TTS + Vocos 24kHz works out-of-the-box on Windows + RTX 4070.">
-                <option value="mkflow" selected>MKFlow-TTS + Vocos 24kHz (Native GPU)</option>
-                <option value="piper">Piper (VITS — External CLI)</option>
-                <option value="matcha">Matcha-TTS (External CLI)</option>
-              </select>
-            </label>
-            <label data-tip="Auto uses real GPU training when CUDA + engine are ready. Calibration runs a fast dry-run loop to test charts, telemetry, and pause/resume without GPU compute.">Execution Mode
-              <select id="run-mode" data-tip="Switch between Real GPU Training (actual neural weights on RTX 4070) and Calibration (fast pipeline dry-run).">
-                <option value="auto">Auto (Real if installed, else Calibration)</option>
-                <option value="calibration">Calibration / Pipeline Verification</option>
-                <option value="real">Real GPU Training</option>
-              </select>
-            </label>
-            <label data-tip="Floating-point precision during training. bf16 (native on RTX 4070) cuts VRAM ~40% and speeds up training without fp16 overflow issues. fp32 uses more VRAM and runs slower.">Precision (8GB RTX 4070)
-              <select id="run-precision" data-tip="bf16 is recommended for RTX 40-series (fast + stable). Use fp16 on older GPUs or fp32 for debugging numerical NaNs.">
-                <option value="bf16" selected>bf16 (Ada Native)</option>
-                <option value="fp16">fp16</option>
-                <option value="fp32">fp32</option>
-              </select>
-            </label>
-            <label data-tip="Number of audio clips processed simultaneously on the GPU per micro-step. Higher = faster but uses more VRAM (risks OOM above 8–12 on 8 GB VRAM).">Batch Size
-              <input type="number" id="run-batch" value="6" min="1" max="64" data-tip="Increase for faster GPU throughput if VRAM has headroom; decrease (e.g. to 4) if you hit CUDA Out-Of-Memory." />
-            </label>
-            <label data-tip="Accumulates gradients over N micro-batches before updating weights. Effective Batch Size = Batch Size × Grad Accum (e.g. 6 × 4 = 24) with zero extra VRAM.">Grad Accum
-              <input type="number" id="run-accum" value="4" min="1" max="32" data-tip="Higher values smooth out noisy gradients and stabilize training on small VRAM cards, at the cost of fewer optimizer steps per epoch." />
-            </label>
-            <label data-tip="Initial AdamW learning rate (decayed via cosine schedule). Too high (>5e-4) causes unstable/diverging loss; too low (<5e-5) learns very slowly.">Learning Rate
-              <input type="number" id="run-lr" value="0.0002" step="0.00005" data-tip="Default 0.0002 (2e-4) is the sweet spot for flow-matching & VITS models. Lower to 1e-4 when fine-tuning." />
-            </label>
-            <label data-tip="Total full passes over all approved training clips. Use 2–5 for quick smoke tests, 50–100 for early intelligibility, and 200–500+ for natural speech.">Max Epochs
-              <input type="number" id="run-epochs" value="50" min="1" max="2000" data-tip="Higher epochs train longer and lower loss until held-out validation loss plateaus or starts rising (overfitting)." />
-            </label>
-            <label data-tip="Runs held-out validation, saves a .pt checkpoint, and synthesizes a Macedonian preview audio every N epochs.">Val Interval (ep)
-              <input type="number" id="run-val-int" value="5" min="1" max="100" data-tip="Lower values (e.g. 1–2) give finer validation curves and more checkpoints; higher values (5–10) save disk space and time." />
-            </label>
-            <label data-tip="Random seed controlling weight initialization and batch shuffling. Keeping the same seed makes two runs scientifically comparable.">Seed
-              <input type="number" id="run-seed" value="42" data-tip="Change the seed to test variance across runs, or keep it fixed when comparing two hyperparameter changes." />
-            </label>
-            <label class="span-2" data-tip="Optional path to a previous .pt (or .ckpt) file to initialize weights from instead of starting from random noise (transfer learning / continued training).">Warm-Start Checkpoint (optional)
-              <input type="text" id="run-warm" placeholder="Leave blank for from-scratch, or path to .pt / .ckpt" data-tip="Paste a checkpoint path from runs/.../checkpoints/ to continue or fine-tune from existing weights." />
-            </label>
-            <label class="span-2" data-tip="Free-text hypothesis or notes saved permanently in SQLite and exported in the JSON experiment report.">Experiment Notes / Hypothesis
-              <input type="text" id="run-notes" placeholder="e.g. Testing 24kHz solo podcast baseline with bf16" data-tip="Record what changed in this experiment (dataset size, LR, speaker filtering) so you can compare results later." />
-            </label>
-            <div class="span-2 btn-row">
-              <button type="submit" class="btn primary" data-tip="Creates a new run directory, snapshots config.yaml & Git commit, caches Vocos mels if needed, and starts GPU training.">Start Training Run</button>
-            </div>
-          </form>
-        </div>
-
-        <div class="card">
-          <div class="card-head">
-            <h2 data-tip="Inspect live or historical runs, control execution (Pause/Resume/Stop), view real-time logs, and export a full JSON scientific report.">Active / Selected Run Control</h2>
-            <select id="sel-run-view" data-tip="Switch which saved training run is displayed in the control panel, logs, and loss/telemetry charts below."></select>
-          </div>
-          <div class="run-control-box">
-            <div class="run-meta-grid">
-              <div data-tip="Current lifecycle state: running, paused (checkpoint saved), stopped, completed, or failed."><span>Status</span><strong id="rc-status">—</strong></div>
-              <div data-tip="Current epoch out of Max Epochs and total optimizer weight-update steps completed."><span>Epoch / Step</span><strong id="rc-progress">—</strong></div>
-              <div data-tip="Lowest held-out validation loss achieved so far. Lower is better; the corresponding checkpoint is starred ★BEST."><span>Best Val Loss</span><strong id="rc-best-val">—</strong></div>
-              <div data-tip="Total wall-clock training time elapsed (excluding paused time) and estimated time remaining (ETA)."><span>Elapsed / ETA</span><strong id="rc-time">—</strong></div>
-              <div data-tip="Exact Git commit hash recorded when this run started. An asterisk (*) indicates uncommitted code edits."><span>Git Commit</span><strong id="rc-git">—</strong></div>
-              <div data-tip="Selected model architecture and execution mode (real GPU vs calibration)."><span>Arch / Mode</span><strong id="rc-arch">—</strong></div>
-            </div>
-            <div class="run-progress-bar" data-tip="Epoch completion progress for the selected training run.">
-              <div id="rc-progress-fill" class="run-progress-fill"></div>
-            </div>
-            <div class="btn-row">
-              <button class="btn warn" id="btn-run-pause" data-tip="Gracefully pauses training after the current batch, saves model + optimizer state to a .pt checkpoint, and frees the GPU.">Pause (Save Ckpt)</button>
-              <button class="btn success" id="btn-run-resume" data-tip="Restores model + optimizer state from the latest saved checkpoint of this run and continues from the exact epoch and step.">Resume</button>
-              <button class="btn danger" id="btn-run-stop" data-tip="Stops the active training run and saves a final checkpoint. You can still inspect its metrics or resume later.">Stop</button>
-              <a class="btn" id="btn-run-report" href="#" target="_blank" data-tip="Downloads a complete JSON scientific report containing config, Git hash, dataset stats, full loss history, checkpoints, and GPU telemetry.">Export Report JSON</a>
-            </div>
-            <div class="log-box" id="run-logs" data-tip="Live streaming training log persisted to runs/<run_id>/train.log."></div>
-          </div>
-        </div>
-      </div>
-
-      <div class="card">
-        <div class="card-head">
-          <h2 data-tip="All saved training runs stored in SQLite and runs/. Shows exact epochs trained, total GPU time spent, and lets you select, resume, or delete runs.">Saved Runs History</h2>
-          <div class="btn-row">
-            <button class="btn" id="btn-runs-refresh" data-tip="Reload the list of saved runs, epoch counts, and elapsed training times.">Refresh Runs</button>
-            <button class="btn danger" id="btn-runs-clear-all" data-tip="Permanently deletes all non-running old runs from SQLite and removes their checkpoint/log folders from D:\MKtts\runs\.">Clear Old Runs</button>
-          </div>
-        </div>
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th data-tip="Experiment name and unique run ID.">Run Name</th>
-                <th data-tip="Current run status (running, paused, stopped, completed, failed).">Status</th>
-                <th data-tip="Number of epochs trained out of Max Epochs, plus total optimizer steps.">Epochs Trained</th>
-                <th data-tip="Total active training time spent on this run.">Time Spent</th>
-                <th data-tip="Lowest held-out validation loss reached.">Best Val</th>
-                <th data-tip="Model architecture and mode (real GPU vs calibration).">Arch / Mode</th>
-                <th data-tip="When this run was created.">Created</th>
-                <th data-tip="Select to inspect charts/logs, Resume from latest checkpoint (auto-adds +25 epochs if completed), or Delete.">Actions</th>
-              </tr>
-            </thead>
-            <tbody id="runs-history-tbody"></tbody>
-          </table>
-        </div>
-      </div>
-
-      <div class="grid-2">
-        <div class="card">
-          <div class="card-head">
-            <h2 data-tip="Loss curves over optimizer steps (lower = better). Total = Flow + 0.5·Mel + 0.5·Dur. Watch Val Total vs Train Total to spot overfitting.">Training &amp; Validation Losses</h2>
-          </div>
-          <div class="chart-box" data-tip="Train Total (blue), Mel Prior L1 (indigo), Duration MSE (purple), Flow/KL (green), and Held-Out Val Total (amber dots)."><canvas id="chart-losses"></canvas></div>
-        </div>
-        <div class="card">
-          <div class="card-head">
-            <h2 data-tip="Objective speech quality & speed on held-out validation clips. MCD (Mel-Cepstral Distortion in dB, lower = closer to real voice); RTF (Real-Time Factor, <1.0 = faster than real time).">Held-Out Quality Metrics (MCD dB &amp; RTF)</h2>
-          </div>
-          <div class="chart-box" data-tip="Red curve: MCD dB (lower means generated mel-spectrograms more closely match ground-truth Macedonian speech). Green curve: RTF (<0.1 means >10x faster than real time)."><canvas id="chart-quality"></canvas></div>
-        </div>
-      </div>
-
-      <div class="card">
-        <div class="card-head">
-          <h2 data-tip="Time-series trace of GPU compute %, CPU %, GPU temperature (°C), and VRAM usage recorded during this run.">Live Hardware Trace (GPU %, VRAM MB, Temp °C, CPU %)</h2>
-        </div>
-        <div class="chart-box" data-tip="Helps diagnose bottlenecks: low GPU% + high CPU% means data loading/alignment is CPU-bound; flat high VRAM confirms your batch size fits 8 GB safely."><canvas id="chart-telemetry"></canvas></div>
-      </div>
-    </section>
-
-    <!-- ==================== TAB 3: MACEDONIAN TESTER ==================== -->
-    <section id="tab-tester" class="tab-panel">
-      <div class="grid-2">
-        <div class="card">
-          <div class="card-head">
-            <h2 data-tip="Generate real Macedonian speech from any saved checkpoint to evaluate pronunciation, prosody, and intelligibility by ear.">Synthesize Macedonian Test Sentence</h2>
-          </div>
-          <div class="form-stack">
-            <label data-tip="Select which saved model checkpoint (.pt or .onnx) to run inference with. ★BEST marks the checkpoint with the lowest held-out validation loss.">Checkpoint
-              <select id="tester-ckpt" data-tip="Compare earlier vs later epochs by selecting different checkpoints and synthesizing the same Macedonian sentence."></select>
-            </label>
-            <label data-tip="Choose which trained speaker voice (Male _M or Female _F) to synthesize in. Populated automatically from the selected multi-speaker checkpoint.">Voice / Speaker (Male / Female)
-              <select id="tester-speaker" data-tip="Switch between discovered male (_M) and female (_F) voices learned by this multi-speaker checkpoint."></select>
-            </label>
-            <label data-tip="Phonetically balanced Macedonian test sentences covering unique Cyrillic sounds (ќ, ѓ, љ, њ, џ, ѕ), pauses, and question intonation.">Preset Phonetically Balanced MK Sentences
-              <select id="tester-presets" data-tip="Selecting a preset copies it into the text box below for quick repeatable A/B testing across checkpoints."></select>
-            </label>
-            <label data-tip="Type any Macedonian Cyrillic sentence. Punctuation (. , ? !) controls pauses and pitch contours.">Custom Macedonian Text (Cyrillic)
-              <textarea id="tester-text" rows="3" placeholder="Внесете македонска реченица за тестирање..." data-tip="Enter Macedonian Cyrillic text to synthesize with the selected checkpoint + Vocos 24 kHz vocoder."></textarea>
-            </label>
-            <div class="btn-row">
-              <button class="btn primary" id="btn-synthesize" data-tip="Runs neural inference (MKFlowTTS ODE + Vocos 24 kHz) on the text above, plays the audio, draws its spectrogram, and saves it to the history table.">Synthesize Preview</button>
-              <button class="btn" id="btn-val-batch" data-tip="Synthesizes the selected held-out validation clip (unseen during training) and loads the real human recording beside it for A/B comparison.">Run Held-Out Val Sample</button>
-            </div>
-            <label data-tip="Choose any held-out validation clip (unseen during training) to compare Real Human audio vs. Model Checkpoint synthesis on the exact same Macedonian sentence.">Held-Out Validation Clip (A/B Reference)
-              <select id="tester-val-clip" data-tip="Select a held-out validation sentence to synthesize and compare side-by-side with the ground-truth podcast recording."></select>
-            </label>
-          </div>
-
-          <div class="preview-player-box">
-            <h3 data-tip="Audio player and spectral analysis for the most recently synthesized or selected preview.">Latest Synthesized Output</h3>
-            <audio id="tester-audio" controls class="full-audio" data-tip="Play synthesized 24 kHz Macedonian audio."></audio>
-            <div id="tester-ref-box" class="ref-audio-box hidden" data-tip="Original human recording from your held-out validation set for direct A/B listening against the synthesized model output.">
-              <span class="muted">Ground-Truth Human Reference (<code id="tester-ref-id"></code>):</span>
-              <audio id="tester-ref-audio" controls class="full-audio"></audio>
-            </div>
-            <div class="muted" id="tester-metrics" data-tip="RTF = inference time ÷ audio length (<1.0 is real-time; 0.05 = 20x faster than real time). MCD = checkpoint validation distortion in dB.">RTF: — | Duration: — | MCD: —</div>
-            <canvas id="tester-wave" width="520" height="72" data-tip="Synthesized audio waveform envelope."></canvas>
-            <canvas id="tester-spec" width="520" height="110" data-tip="Synthesized log-spectrogram. Crisp harmonic formants indicate clear, natural speech; blurry energy indicates under-training."></canvas>
-          </div>
-        </div>
-
-        <div class="card">
-          <div class="card-head">
-            <h2 data-tip="Chronological log of all automatic validation previews and manual Macedonian test syntheses saved in SQLite.">Saved Previews &amp; Checkpoint Progression</h2>
-          </div>
-          <div class="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th data-tip="val_auto = generated automatically during training validation; custom = manually synthesized; held_out_val = unseen validation sentence.">Kind</th>
-                  <th data-tip="Checkpoint ID used to generate this audio sample.">Checkpoint</th>
-                  <th data-tip="Real-Time Factor (inference seconds ÷ audio seconds). Lower is faster; <1.0 is real-time capable.">RTF</th>
-                  <th data-tip="Validation Mel-Cepstral Distortion (dB) of the checkpoint at the time of synthesis. Lower is better.">MCD</th>
-                  <th data-tip="Macedonian Cyrillic input text synthesized.">Text (MK)</th>
-                  <th data-tip="Load and play this saved audio sample with its waveform and spectrogram.">Play</th>
-                </tr>
-              </thead>
-              <tbody id="previews-tbody"></tbody>
-            </table>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- ==================== TAB 4: EXPERIMENT COMPARE ==================== -->
-    <section id="tab-compare" class="tab-panel">
-      <div class="card">
-        <div class="card-head">
-          <h2 data-tip="Complete traceable registry of every training run. Check boxes to overlay multiple runs' validation loss curves below.">All Saved Experiments (Traceable Registry)</h2>
-          <button class="btn" id="btn-refresh-compare" data-tip="Reload all saved experiments and refresh the comparison chart.">Refresh</button>
-        </div>
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th data-tip="Toggle to include or exclude this run's validation loss curve in the overlay chart below.">Overlay</th>
-                <th data-tip="Experiment name.">Run Name</th>
-                <th data-tip="Model architecture and execution mode (real GPU vs calibration).">Arch/Mode</th>
-                <th data-tip="Final or current run status.">Status</th>
-                <th data-tip="Completed epochs vs configured Max Epochs.">Epochs</th>
-                <th data-tip="Best (lowest) held-out validation loss reached during the run.">Best Val</th>
-                <th data-tip="Total active training time.">Elapsed</th>
-                <th data-tip="Git commit hash when the run was launched.">Git</th>
-                <th data-tip="Saved experiment notes / hypothesis.">Notes</th>
-              </tr>
-            </thead>
-            <tbody id="compare-tbody"></tbody>
-          </table>
-        </div>
-      </div>
-
-      <div class="card">
-        <div class="card-head">
-          <h2 data-tip="Overlaid held-out validation loss vs epoch for all checked runs above. Use this to see which hyperparameters or datasets converge fastest and lowest.">Multi-Run Validation Loss Comparison</h2>
-        </div>
-        <div class="chart-box" data-tip="X-axis: Epoch; Y-axis: Held-out Validation Loss (lower is better)."><canvas id="chart-compare"></canvas></div>
-      </div>
-    </section>
-  </main>
 
   <div id="toast" class="toast hidden"></div>
   <div id="mk-tooltip" class="mk-tooltip hidden" role="tooltip"></div>
