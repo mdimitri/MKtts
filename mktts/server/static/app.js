@@ -322,6 +322,19 @@
     if (res.queued === 0) toast("All episodes with captions are already processed.");
     else toast(`Queued ${res.queued} pending episode(s) for processing...`);
   });
+  $("btn-auto-spk").addEventListener("click", async () => {
+    toast("Auto-discovering per-episode speakers & linking recurring hosts across all podcasts...");
+    try {
+      const res = await api("/api/dataset/auto-discover-speakers", { method: "POST" });
+      const summary = (res.global_speakers || [])
+        .map((s) => `${s.speaker} (${s.episodes_count}ep, ${s.clips} clips, ${fmtTime(s.duration_sec)})`)
+        .join(" | ");
+      toast(`Found ${res.global_speakers.length} global speaker(s): ${summary}`, 7000);
+      await refreshDataset();
+    } catch (err) {
+      toast(`Auto-discover failed: ${err.message}`);
+    }
+  });
   $("btn-cluster-spk").addEventListener("click", async () => {
     const k = Number($("spk-k").value || 2);
     toast(`Clustering clips into ${k} speakers...`);
@@ -354,10 +367,10 @@
   $("btn-clip-reject").addEventListener("click", () => saveClipDecision("rejected"));
   $("btn-match-voice").addEventListener("click", async () => {
     if (!state.selectedClipId) return toast("Select a clean clip of your target speaker first.");
-    const thrStr = prompt("Voiceprint cosine similarity threshold (0.85 = looser, 0.92 = balanced, 0.96 = strict):", "0.92");
+    const thrStr = prompt("ECAPA-TDNN voiceprint similarity threshold (0.38 = looser, 0.48 = balanced, 0.60 = strict):", "0.48");
     if (!thrStr) return;
     const thr = Number(thrStr);
-    if (Number.isNaN(thr) || thr <= 0.5 || thr >= 1.0) return toast("Enter a threshold between 0.50 and 0.99.");
+    if (Number.isNaN(thr) || thr <= 0.1 || thr >= 1.0) return toast("Enter a threshold between 0.10 and 0.99.");
     toast("Matching target voice across all podcast clips...");
     try {
       const res = await api(`/api/dataset/match-voice/${state.selectedClipId}?threshold=${thr}`, { method: "POST" });
@@ -727,6 +740,7 @@
       ckptSel.appendChild(opt);
     });
     if (prevVal) ckptSel.value = prevVal;
+    await refreshCheckpointSpeakers();
 
     const tbody = $("previews-tbody");
     tbody.innerHTML = "";
@@ -769,10 +783,30 @@
     } catch {}
   }
 
+  async function refreshCheckpointSpeakers() {
+    const spkSel = $("tester-speaker");
+    if (!spkSel) return;
+    const [, ckptId] = ($("tester-ckpt").value || "|").split("|");
+    if (!ckptId) {
+      spkSel.innerHTML = `<option value="">Default Voice</option>`;
+      return;
+    }
+    try {
+      const res = await api(`/api/tester/checkpoint-speakers/${encodeURIComponent(ckptId)}`);
+      const spks = res.speakers || ["spk_0"];
+      spkSel.innerHTML = spks.map((s) => `<option value="${s}">${s}</option>`).join("");
+    } catch {
+      spkSel.innerHTML = `<option value="">Default Voice</option>`;
+    }
+  }
+
+  $("tester-ckpt").addEventListener("change", refreshCheckpointSpeakers);
+
   $("btn-synthesize").addEventListener("click", async () => {
     const text = $("tester-text").value.trim();
     if (!text) return toast("Enter Macedonian text first.");
     const [runId, ckptId] = ($("tester-ckpt").value || "|").split("|");
+    const speaker = $("tester-speaker")?.value || null;
     try {
       const p = await api("/api/tester/synthesize", {
         method: "POST",
@@ -780,7 +814,8 @@
           text,
           run_id: runId || null,
           checkpoint_id: ckptId || null,
-          kind: "custom",
+          speaker,
+          kind: speaker ? `custom_${speaker}` : "custom",
         }),
       });
       await refreshPreviews();
@@ -799,12 +834,14 @@
     const c = state.valClips.find((x) => x.id === chosenId) || state.valClips[0];
     $("tester-text").value = c.text;
     const [runId, ckptId] = ($("tester-ckpt").value || "|").split("|");
+    const speaker = $("tester-speaker")?.value || c.speaker || null;
     const p = await api("/api/tester/synthesize", {
       method: "POST",
       body: JSON.stringify({
         text: c.text,
         run_id: runId || null,
         checkpoint_id: ckptId || null,
+        speaker,
         kind: "held_out_val",
         ref_clip_id: c.id,
       }),

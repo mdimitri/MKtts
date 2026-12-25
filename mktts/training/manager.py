@@ -321,6 +321,29 @@ class RunManager:
                 "and click 'Process' on your podcast episode first."
             )
 
+        # Zero-manual-input guard: if clips haven't been speaker-discovered yet, auto-discover now
+        unique_spks = {c.get("speaker") or "spk_0" for c in all_approved}
+        if unique_spks == {"spk_0"} and len(all_approved) >= 20:
+            from ..dataset.speaker import auto_discover_speakers
+
+            self._log(run_id, run_dir, "Auto-discovering & linking speakers across podcasts...")
+            disc = auto_discover_speakers(self.db)
+            self._log(
+                run_id,
+                run_dir,
+                f"Discovered {len(disc['global_speakers'])} global speaker(s): "
+                + ", ".join(f"{s['speaker']}({s['clips']})" for s in disc["global_speakers"]),
+            )
+            all_approved = self.db.list_clips(status="approved", limit=100_000, offset=0)["items"]
+
+        # Build deterministic speaker_to_id map ordered by clip count descending
+        spk_counts: dict[str, int] = {}
+        for c in all_approved:
+            s = c.get("speaker") or "spk_0"
+            spk_counts[s] = spk_counts.get(s, 0) + 1
+        ordered_spks = sorted(spk_counts.keys(), key=lambda k: spk_counts[k], reverse=True)
+        speaker_to_id = {s: idx for idx, s in enumerate(ordered_spks)}
+
         train_clips = [c for c in all_approved if c["split"] != "val"]
         val_clips = [c for c in all_approved if c["split"] == "val"]
         if not val_clips:
@@ -331,7 +354,8 @@ class RunManager:
         self._log(
             run_id,
             run_dir,
-            f"Loaded {len(train_clips)} train clips + {len(val_clips)} held-out val clips on {device.upper()}.",
+            f"Loaded {len(train_clips)} train + {len(val_clips)} held-out val clips across "
+            f"{len(speaker_to_id)} speaker(s) ({', '.join(ordered_spks)}) on {device.upper()}.",
         )
         self._log(run_id, run_dir, "Loading pretrained Vocos 24 kHz vocoder & caching mel-spectrograms...")
         vocos = load_vocos(device)
@@ -340,8 +364,8 @@ class RunManager:
         mel_cache_dir.mkdir(parents=True, exist_ok=True)
         tokenizer = MacedonianTokenizer()
 
-        def prepare_items(clips: list[dict[str, Any]]) -> list[tuple[list[int], Path]]:
-            items: list[tuple[list[int], Path]] = []
+        def prepare_items(clips: list[dict[str, Any]]) -> list[tuple[list[int], Path, int]]:
+            items: list[tuple[list[int], Path, int]] = []
             for idx, c in enumerate(clips):
                 if self._stop_event.is_set() or self._pause_event.is_set():
                     break
@@ -354,7 +378,8 @@ class RunManager:
                     torch.save(mel, mel_p)
                 toks = tokenizer.encode(c["text"])
                 if len(toks) >= 3:
-                    items.append((toks, mel_p))
+                    spk_id = speaker_to_id.get(c.get("speaker") or "spk_0", 0)
+                    items.append((toks, mel_p, spk_id))
                 if idx > 0 and idx % 50 == 0:
                     self._log(run_id, run_dir, f"Cached Vocos mels: {idx}/{len(clips)}...")
             return items
@@ -364,7 +389,12 @@ class RunManager:
         if not train_items:
             raise RuntimeError("No valid training clips could be prepared.")
 
-        model = MKFlowTTS(vocab_size=tokenizer.vocab_size, n_mels=100, d_model=256).to(device)
+        model = MKFlowTTS(
+            vocab_size=tokenizer.vocab_size,
+            n_mels=100,
+            d_model=256,
+            num_speakers=len(speaker_to_id),
+        ).to(device)
         n_params = sum(p.numel() for p in model.parameters()) / 1e6
         lr_base = float(cfg.get("learning_rate", 2e-4))
         optimizer = torch.optim.AdamW(model.parameters(), lr=lr_base, betas=(0.9, 0.98), weight_decay=1e-4)
@@ -393,9 +423,19 @@ class RunManager:
 
         if ckpt_to_load and ckpt_to_load.exists() and ckpt_to_load.suffix == ".pt":
             payload = torch.load(str(ckpt_to_load), map_location=device, weights_only=False)
-            model.load_state_dict(payload["model_state"])
-            if resume_ckpt and "optimizer_state" in payload:
-                optimizer.load_state_dict(payload["optimizer_state"])
+            saved_n_spk = int(payload.get("num_speakers", 1))
+            if saved_n_spk == len(speaker_to_id):
+                model.load_state_dict(payload["model_state"], strict=False)
+                if resume_ckpt and "optimizer_state" in payload:
+                    try:
+                        optimizer.load_state_dict(payload["optimizer_state"])
+                    except Exception:
+                        pass
+            else:
+                # Warm-start across different speaker count: load all non-speaker weights
+                filtered = {k: v for k, v in payload["model_state"].items() if not k.startswith("spk_emb.")}
+                model.load_state_dict(filtered, strict=False)
+            if resume_ckpt:
                 start_epoch = int(payload.get("epoch", 0))
                 step = int(payload.get("step", 0))
                 best_val = payload.get("best_val_loss", best_val)
@@ -407,9 +447,12 @@ class RunManager:
             f"MKFlowTTS initialized: {n_params:.2f}M params | bs={batch_size}x{grad_accum} | prec={prec} | epochs {start_epoch + 1}..{max_epochs}",
         )
 
-        def collate(batch: list[tuple[list[int], Path]]) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        def collate(
+            batch: list[tuple[list[int], Path, int]]
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
             toks_list = [b[0] for b in batch]
             mels_list = [torch.load(b[1], map_location="cpu", weights_only=True) for b in batch]
+            spk_ids = torch.tensor([b[2] for b in batch], dtype=torch.long)
             max_t = max(len(t) for t in toks_list)
             max_m = max(m.shape[1] for m in mels_list)
             toks = torch.zeros((len(batch), max_t), dtype=torch.long)
@@ -421,7 +464,7 @@ class RunManager:
                 t_lens[i] = len(tk)
                 mels[i, :, : ml.shape[1]] = ml
                 m_lens[i] = ml.shape[1]
-            return toks.to(device), t_lens.to(device), mels.to(device), m_lens.to(device)
+            return toks.to(device), t_lens.to(device), mels.to(device), m_lens.to(device), spk_ids.to(device)
 
         def save_ckpt(ep_num: int, st_num: int, val_loss: float | None, mcd: float | None, is_best: bool) -> str:
             ckpt_id = f"{run_id}_ep{ep_num:04d}_s{st_num}"
@@ -433,6 +476,8 @@ class RunManager:
                     "vocab_size": tokenizer.vocab_size,
                     "n_mels": 100,
                     "d_model": 256,
+                    "num_speakers": len(speaker_to_id),
+                    "speaker_to_id": speaker_to_id,
                     "epoch": ep_num,
                     "step": st_num,
                     "val_loss": val_loss,
@@ -473,10 +518,10 @@ class RunManager:
                 if self._pause_event.is_set() or self._stop_event.is_set():
                     break
                 batch = train_items[b_idx : b_idx + batch_size]
-                toks, t_lens, mels, m_lens = collate(batch)
+                toks, t_lens, mels, m_lens, spk_ids = collate(batch)
 
                 with torch.amp.autocast("cuda", enabled=use_amp, dtype=amp_dtype):
-                    losses = model.forward_loss(toks, t_lens, mels, m_lens)
+                    losses = model.forward_loss(toks, t_lens, mels, m_lens, speaker_ids=spk_ids)
                     loss_scaled = losses["loss_total"] / grad_accum
 
                 scaler.scale(loss_scaled).backward()
@@ -536,9 +581,9 @@ class RunManager:
                 with torch.no_grad():
                     for vb_idx in range(0, len(val_items), batch_size):
                         vbatch = val_items[vb_idx : vb_idx + batch_size]
-                        toks, t_lens, mels, m_lens = collate(vbatch)
+                        toks, t_lens, mels, m_lens, spk_ids = collate(vbatch)
                         with torch.amp.autocast("cuda", enabled=use_amp, dtype=amp_dtype):
-                            vl = model.forward_loss(toks, t_lens, mels, m_lens)
+                            vl = model.forward_loss(toks, t_lens, mels, m_lens, speaker_ids=spk_ids)
                         val_tot += float(vl["loss_total"].item())
                         val_mel += float(vl["loss_mel"].item())
                         val_mcd += float(vl["mcd_db"].item())
@@ -561,15 +606,23 @@ class RunManager:
                 if ckpt_id:
                     test_sents = load_config().get("test_sentences_mk", [])
                     sample_text = test_sents[0] if test_sents else "Добродојдовте во македонската лабораторија."
-                    prev = synthesize_preview(
-                        db=self.db,
-                        text=sample_text,
-                        run_id=run_id,
-                        checkpoint_id=ckpt_id,
-                        kind="val_auto",
-                        out_dir=run_dir / "previews",
-                    )
-                    rtf_val = float(prev.get("rtf") or 0.0)
+                    # Preview primary female & male voices if both exist
+                    preview_spks = [ordered_spks[0]]
+                    for s in ordered_spks[1:]:
+                        if ("_F" in s and "_F" not in preview_spks[0]) or ("_M" in s and "_M" not in preview_spks[0]):
+                            preview_spks.append(s)
+                            break
+                    for ps in preview_spks:
+                        prev = synthesize_preview(
+                            db=self.db,
+                            text=sample_text,
+                            run_id=run_id,
+                            checkpoint_id=ckpt_id,
+                            speaker=ps,
+                            kind=f"val_{ps}",
+                            out_dir=run_dir / "previews",
+                        )
+                        rtf_val = float(prev.get("rtf") or rtf_val)
 
                 val_metric = {
                     "ts": time.time(),

@@ -152,12 +152,14 @@ class MKFlowTTS(nn.Module):
     designed for 8 GB VRAM GPUs and paired with pretrained Vocos 24 kHz vocoder.
     """
 
-    def __init__(self, vocab_size: int, n_mels: int = 100, d_model: int = 256) -> None:
+    def __init__(self, vocab_size: int, n_mels: int = 100, d_model: int = 256, num_speakers: int = 1) -> None:
         super().__init__()
         self.n_mels = n_mels
         self.d_model = d_model
+        self.num_speakers = max(1, num_speakers)
 
         self.emb = nn.Embedding(vocab_size, d_model, padding_idx=0)
+        self.spk_emb = nn.Embedding(self.num_speakers, d_model)
         self.pos_conv = nn.Conv1d(d_model, d_model, kernel_size=5, padding=2, groups=8)
         enc_layer = nn.TransformerEncoderLayer(
             d_model=d_model,
@@ -191,21 +193,36 @@ class MKFlowTTS(nn.Module):
             nn.Conv1d(d_model, n_mels, 1),
         )
 
-    def encode_text(self, tokens: torch.Tensor, text_lengths: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def encode_text(
+        self,
+        tokens: torch.Tensor,
+        text_lengths: torch.Tensor,
+        speaker_ids: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         B, T = tokens.shape
+        if speaker_ids is None:
+            speaker_ids = torch.zeros(B, device=tokens.device, dtype=torch.long)
+        spk_e = self.spk_emb(speaker_ids.clamp(0, self.num_speakers - 1))  # [B, d_model]
         text_mask = (torch.arange(T, device=tokens.device)[None, :] < text_lengths[:, None]).float()
         x = self.emb(tokens)
         x = x + self.pos_conv(x.transpose(1, 2)).transpose(1, 2)
         h = self.encoder(x, src_key_padding_mask=(text_mask == 0))
-        h = h * text_mask.unsqueeze(-1)
+        h = (h + spk_e[:, None, :]) * text_mask.unsqueeze(-1)
         mu_text = self.prior_proj(h) * text_mask.unsqueeze(-1)
-        return h, mu_text, text_mask
+        return h, mu_text, text_mask, spk_e
 
     def predict_velocity(
-        self, xt: torch.Tensor, t: torch.Tensor, cond_mu: torch.Tensor, mel_mask: torch.Tensor
+        self,
+        xt: torch.Tensor,
+        t: torch.Tensor,
+        cond_mu: torch.Tensor,
+        mel_mask: torch.Tensor,
+        spk_e: torch.Tensor | None = None,
     ) -> torch.Tensor:
         # xt, cond_mu: [B, n_mels, T_mel], mel_mask: [B, 1, T_mel]
         t_e = self.time_emb(t)
+        if spk_e is not None:
+            t_e = t_e + spk_e
         h = self.in_proj(torch.cat([xt, cond_mu], dim=1)) * mel_mask
         for blk in self.blocks:
             h = blk(h, t_e, mel_mask)
@@ -217,16 +234,17 @@ class MKFlowTTS(nn.Module):
         text_lengths: torch.Tensor,
         mel: torch.Tensor,
         mel_lengths: torch.Tensor,
+        speaker_ids: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """
-        tokens: [B, T_text], mel: [B, n_mels, T_mel]
+        tokens: [B, T_text], mel: [B, n_mels, T_mel], speaker_ids: [B]
         Returns dict with loss_total, loss_mel (prior), loss_dur, loss_flow, mcd_db.
         """
         B, _, T_mel = mel.shape
         mel_mask = (torch.arange(T_mel, device=mel.device)[None, :] < mel_lengths[:, None]).float()
         mel_mask_3d = mel_mask.unsqueeze(1)  # [B, 1, T_mel]
 
-        h, mu_text, text_mask = self.encode_text(tokens, text_lengths)
+        h, mu_text, text_mask, spk_e = self.encode_text(tokens, text_lengths, speaker_ids=speaker_ids)
 
         # Compute MAS alignments on CPU (no grad) using Gaussian log-likelihood
         with torch.no_grad():
@@ -272,7 +290,7 @@ class MKFlowTTS(nn.Module):
         t_view = t[:, None, None]
         xt = (1.0 - t_view) * x0 + t_view * mel
         v_target = mel - x0
-        v_pred = self.predict_velocity(xt, t, mu_aligned.detach(), mel_mask_3d)
+        v_pred = self.predict_velocity(xt, t, mu_aligned.detach(), mel_mask_3d, spk_e=spk_e)
         loss_flow = F.mse_loss(v_pred, v_target * mel_mask_3d, reduction="sum") / denom_mel
 
         loss_total = loss_flow + 0.5 * loss_mel + 0.5 * loss_dur
@@ -295,13 +313,15 @@ class MKFlowTTS(nn.Module):
     def infer_mel(
         self,
         tokens: torch.Tensor,
+        speaker_id: int = 0,
         n_steps: int = 12,
         temperature: float = 0.667,
         length_scale: float = 1.0,
     ) -> torch.Tensor:
         """Synthesize mel-spectrogram [1, n_mels, T_mel] via Euler ODE flow matching."""
         text_lengths = torch.tensor([tokens.shape[1]], device=tokens.device, dtype=torch.long)
-        h, mu_text, text_mask = self.encode_text(tokens, text_lengths)
+        spk_t = torch.tensor([speaker_id], device=tokens.device, dtype=torch.long)
+        h, mu_text, text_mask, spk_e = self.encode_text(tokens, text_lengths, speaker_ids=spk_t)
         log_dur = self.dur_pred(h, text_mask)
         dur = torch.clamp(torch.round((torch.exp(log_dur) - 1.0) * length_scale), min=1.0)
         mu_aligned = length_regulate(mu_text, dur).transpose(1, 2)  # [1, M, T_mel]
@@ -311,7 +331,7 @@ class MKFlowTTS(nn.Module):
         dt = 1.0 / n_steps
         for i in range(n_steps):
             t = torch.full((1,), i * dt, device=tokens.device, dtype=mu_aligned.dtype)
-            v = self.predict_velocity(x, t, mu_aligned, mel_mask)
+            v = self.predict_velocity(x, t, mu_aligned, mel_mask, spk_e=spk_e)
             x = x + v * dt
         return x
 
@@ -351,6 +371,7 @@ def synthesize_with_native_checkpoint(
     ckpt_path: Path,
     text: str,
     out_wav: Path,
+    speaker: str | None = None,
     device: str | None = None,
     n_steps: int = 12,
 ) -> tuple[float, float]:
@@ -358,19 +379,24 @@ def synthesize_with_native_checkpoint(
     dev = device or ("cuda" if torch.cuda.is_available() else "cpu")
     tokenizer = MacedonianTokenizer()
     payload = torch.load(str(ckpt_path), map_location=dev, weights_only=False)
+    spk_map: dict[str, int] = payload.get("speaker_to_id") or {"spk_0": 0}
+    num_speakers = int(payload.get("num_speakers", max(1, len(spk_map))))
     model = MKFlowTTS(
         vocab_size=payload.get("vocab_size", tokenizer.vocab_size),
         n_mels=payload.get("n_mels", 100),
         d_model=payload.get("d_model", 256),
+        num_speakers=num_speakers,
     ).to(dev)
-    model.load_state_dict(payload["model_state"])
+    # strict=False keeps backward compatibility with earlier single-speaker checkpoints
+    model.load_state_dict(payload["model_state"], strict=False)
     model.eval()
     vocos = load_vocos(dev)
 
+    spk_id = spk_map.get(speaker, 0) if speaker else 0
     tokens = torch.tensor([tokenizer.encode(text)], device=dev, dtype=torch.long)
     t0 = time.perf_counter()
     with torch.no_grad():
-        mel = model.infer_mel(tokens, n_steps=n_steps)
+        mel = model.infer_mel(tokens, speaker_id=spk_id, n_steps=n_steps)
         wav = vocos.decode(mel).squeeze(0).float().cpu().numpy()
     if dev == "cuda":
         torch.cuda.synchronize()

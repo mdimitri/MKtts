@@ -40,20 +40,22 @@ if not exist "%PY_EXE%" (
     )
 )
 
-:: Check if core dependencies + PyTorch/Vocos are installed
-"%PY_EXE%" -c "import fastapi, uvicorn, psutil, soundfile, scipy, imageio_ffmpeg, yaml, torch, torchaudio, vocos" >nul 2>&1
+:: Check if core dependencies + PyTorch/Vocos/SpeechBrain are installed
+"%PY_EXE%" -c "import fastapi, uvicorn, psutil, soundfile, scipy, imageio_ffmpeg, yaml, torch, torchaudio, vocos, speechbrain" >nul 2>&1
 if errorlevel 1 (
     echo [2/3] Installing MKtts workstation + CUDA training dependencies ...
     where uv >nul 2>&1
     if !errorlevel! equ 0 (
         uv pip install --python "%PY_EXE%" -r requirements.txt
         uv pip install --python "%PY_EXE%" torch torchaudio --index-url https://download.pytorch.org/whl/cu124
-        uv pip install --python "%PY_EXE%" vocos
+        uv pip install --python "%PY_EXE%" vocos hyperpyyaml joblib sentencepiece requests
+        uv pip install --python "%PY_EXE%" --no-deps speechbrain
     ) else (
         "%PY_EXE%" -m pip install --upgrade pip
         "%PY_EXE%" -m pip install -r requirements.txt
         "%PY_EXE%" -m pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu124
-        "%PY_EXE%" -m pip install vocos
+        "%PY_EXE%" -m pip install vocos hyperpyyaml joblib sentencepiece requests
+        "%PY_EXE%" -m pip install --no-deps speechbrain
     )
     if errorlevel 1 (
         echo [ERROR] Dependency installation failed.

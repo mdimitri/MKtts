@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any
 
@@ -7,59 +8,155 @@ import numpy as np
 import soundfile as sf
 from scipy import signal
 
+from ..config import get_paths
 from ..db import Database
 
+_ECAPA_MODEL: dict[str, Any] = {}
 
-def _extract_speaker_embedding(wav_path: Path) -> np.ndarray | None:
+
+def _load_ecapa_encoder() -> tuple[Any | None, str]:
     """
-    Lightweight, offline acoustic voiceprint (log-mel mean/std + pitch/spectral stats).
-    Requires zero external tokens or heavy downloads; cleanly separates distinct voices
-    (e.g. male/female or host/guest) in podcast interviews.
+    Lazy-load pretrained SpeechBrain ECAPA-TDNN (VoxCeleb 192-dim neural speaker encoder)
+    on CUDA if available. Zero HuggingFace token required; copies files safely on Windows.
+    """
+    if "model" in _ECAPA_MODEL:
+        return _ECAPA_MODEL["model"], _ECAPA_MODEL["device"]
+    try:
+        import torch
+        from speechbrain.inference.speaker import EncoderClassifier
+        from speechbrain.utils.fetching import LocalStrategy
+
+        os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+        device = "cuda:0" if torch.cuda.is_available() else "cpu"
+        save_dir = get_paths()["root"] / "models" / "ecapa_voxceleb"
+        save_dir.mkdir(parents=True, exist_ok=True)
+        model = EncoderClassifier.from_hparams(
+            source="speechbrain/spkrec-ecapa-voxceleb",
+            savedir=str(save_dir),
+            run_opts={"device": device},
+            local_strategy=LocalStrategy.COPY,
+        )
+        _ECAPA_MODEL["model"] = model
+        _ECAPA_MODEL["device"] = device
+        return model, device
+    except Exception:
+        _ECAPA_MODEL["model"] = None
+        _ECAPA_MODEL["device"] = "cpu"
+        return None, "cpu"
+
+
+def _estimate_pitch_hz(audio: np.ndarray, sr: int) -> float | None:
+    """Fast autocorrelation F0 estimate (70–320 Hz) for male/female label tagging."""
+    if audio.size < int(sr * 0.25):
+        return None
+    seg_len = min(audio.size, int(sr * 1.2))
+    start = max(0, (audio.size - seg_len) // 2)
+    seg = audio[start : start + seg_len]
+
+    frame = int(sr * 0.04)
+    hop = int(sr * 0.02)
+    min_lag = max(1, int(sr / 320.0))
+    max_lag = max(min_lag + 1, int(sr / 70.0))
+    if frame <= max_lag:
+        return None
+
+    f0s: list[float] = []
+    for pos in range(0, seg.size - frame, hop):
+        x = seg[pos : pos + frame]
+        if float(np.mean(x * x)) < 1e-4:
+            continue
+        x = x - np.mean(x)
+        ac = np.correlate(x, x, mode="full")[frame - 1 :]
+        if ac[0] <= 1e-9:
+            continue
+        ac_norm = ac / ac[0]
+        region = ac_norm[min_lag:max_lag]
+        if region.size == 0:
+            continue
+        peak_idx = int(np.argmax(region))
+        if region[peak_idx] > 0.38:
+            f0s.append(sr / float(min_lag + peak_idx))
+
+    if len(f0s) < 3:
+        return None
+    return float(np.median(f0s))
+
+
+def _classical_fallback_embedding(audio: np.ndarray, sr: int, f0_hz: float | None) -> np.ndarray:
+    f0_norm = (f0_hz / 250.0) if f0_hz else 0.65
+    pe = np.append(audio[0], audio[1:] - 0.97 * audio[:-1])
+    nperseg = min(1024, pe.size)
+    freqs, _, sxx = signal.spectrogram(pe, fs=sr, nperseg=nperseg, noverlap=nperseg // 2)
+    mag = np.sqrt(sxx + 1e-10)
+    log_mag = np.log(mag + 1e-6)
+    edges = np.geomspace(80.0, min(7600.0, sr / 2.0 - 50.0), 25)
+    bands = [
+        log_mag[(freqs >= edges[i]) & (freqs < edges[i + 1])].mean(axis=0)
+        if np.any((freqs >= edges[i]) & (freqs < edges[i + 1]))
+        else np.zeros(log_mag.shape[1], dtype=np.float32)
+        for i in range(24)
+    ]
+    band_mat = np.stack(bands, axis=0)
+    vec = np.concatenate(
+        [band_mat.mean(axis=1), band_mat.std(axis=1), np.array([f0_norm * 2.5], dtype=np.float32)]
+    )
+    return (vec / (np.linalg.norm(vec) + 1e-9)).astype(np.float32)
+
+
+def _extract_speaker_embedding(
+    wav_path: Path, clip_id: str | None = None
+) -> tuple[np.ndarray | None, bool]:
+    """
+    Extract L2-normalized 192-dim ECAPA-TDNN neural speaker embedding (cached on disk).
+    Returns (embedding, used_neural).
     """
     if not wav_path.exists():
-        return None
+        return None, False
+    ecapa, device = _load_ecapa_encoder()
+    if ecapa is not None:
+        cache_dir = get_paths()["processed"] / "spk_embs_ecapa"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        cache_file = cache_dir / f"{clip_id or wav_path.stem}.npy"
+        if cache_file.exists():
+            try:
+                emb = np.load(str(cache_file)).astype(np.float32)
+                if emb.ndim == 1 and emb.size == 192:
+                    return emb, True
+            except Exception:
+                pass
+        audio, sr = sf.read(str(wav_path), dtype="float32")
+        if audio.ndim > 1:
+            audio = np.mean(audio, axis=1)
+        if audio.size < int(sr * 0.4):
+            return None, False
+        import torch
+        import torchaudio
+
+        wav_t = torch.from_numpy(audio).unsqueeze(0)
+        if sr != 16000:
+            wav_t = torchaudio.functional.resample(wav_t, orig_freq=sr, new_freq=16000)
+        wav_t = wav_t.to(device)
+        with torch.no_grad():
+            emb_t = ecapa.encode_batch(wav_t).squeeze().float().cpu().numpy()
+        emb = (emb_t / (np.linalg.norm(emb_t) + 1e-9)).astype(np.float32)
+        np.save(str(cache_file), emb)
+        return emb, True
+
     audio, sr = sf.read(str(wav_path), dtype="float32")
     if audio.ndim > 1:
         audio = np.mean(audio, axis=1)
     if audio.size < int(sr * 0.4):
-        return None
-
-    # Pre-emphasis
-    audio = np.append(audio[0], audio[1:] - 0.97 * audio[:-1])
-    nperseg = min(1024, audio.size)
-    freqs, _, sxx = signal.spectrogram(audio, fs=sr, nperseg=nperseg, noverlap=nperseg // 2)
-    mag = np.sqrt(sxx + 1e-10)
-    log_mag = np.log(mag + 1e-6)
-
-    # 24 log-spaced frequency bands (mel-like)
-    edges = np.geomspace(80.0, min(7600.0, sr / 2.0 - 50.0), 25)
-    bands = []
-    for i in range(24):
-        mask = (freqs >= edges[i]) & (freqs < edges[i + 1])
-        if np.any(mask):
-            bands.append(log_mag[mask].mean(axis=0))
-        else:
-            bands.append(np.zeros(log_mag.shape[1], dtype=np.float32))
-    band_mat = np.stack(bands, axis=0)  # [24, T]
-
-    # Voice statistics: mean + std across time, spectral centroid, low/high energy ratio
-    feat_mean = band_mat.mean(axis=1)
-    feat_std = band_mat.std(axis=1)
-    centroid = float(np.sum(freqs[:, None] * mag) / (np.sum(mag) + 1e-9)) / 4000.0
-    low_band = float(mag[freqs < 400.0].mean())
-    mid_band = float(mag[(freqs >= 400.0) & (freqs < 2500.0)].mean())
-    ratio = low_band / (mid_band + 1e-6)
-
-    vec = np.concatenate([feat_mean, feat_std, np.array([centroid, ratio], dtype=np.float32)])
-    norm = float(np.linalg.norm(vec) + 1e-9)
-    return (vec / norm).astype(np.float32)
+        return None, False
+    f0_hz = _estimate_pitch_hz(audio, sr)
+    return _classical_fallback_embedding(audio, sr, f0_hz), False
 
 
-def _kmeans_cosine(X: np.ndarray, k: int, iters: int = 25, seed: int = 42) -> np.ndarray:
+def _kmeans_cosine(X: np.ndarray, k: int, iters: int = 30, seed: int = 42) -> np.ndarray:
     rng = np.random.default_rng(seed)
     n = X.shape[0]
     k = max(1, min(k, n))
-    # k-means++ initialization
+    if k == 1:
+        return np.zeros(n, dtype=np.int32)
     centroids = [X[rng.integers(0, n)]]
     for _ in range(1, k):
         sims = np.max(X @ np.stack(centroids, axis=0).T, axis=1)
@@ -83,8 +180,194 @@ def _kmeans_cosine(X: np.ndarray, k: int, iters: int = 25, seed: int = 42) -> np
     return labels
 
 
+def _cosine_silhouette(X: np.ndarray, labels: np.ndarray) -> float:
+    n = X.shape[0]
+    uniq = np.unique(labels)
+    if uniq.size < 2 or n < 4:
+        return -1.0
+    if n > 350:
+        idx = np.linspace(0, n - 1, 350).astype(int)
+        X = X[idx]
+        labels = labels[idx]
+        n = X.shape[0]
+    dist = np.clip(1.0 - (X @ X.T), 0.0, 2.0)
+    scores: list[float] = []
+    for i in range(n):
+        same = labels == labels[i]
+        same[i] = False
+        a = float(dist[i, same].mean()) if np.any(same) else 0.0
+        b = min(float(dist[i, labels == u].mean()) for u in uniq if u != labels[i])
+        scores.append((b - a) / max(a, b, 1e-9))
+    return float(np.mean(scores))
+
+
+def auto_discover_speakers(
+    db: Database,
+    max_speakers_per_episode: int = 3,
+    cross_episode_merge_threshold: float | None = None,
+) -> dict[str, Any]:
+    """
+    Production-grade, zero-manual-input 2-stage speaker discovery using SpeechBrain ECAPA-TDNN
+    192-dim neural speaker embeddings (CUDA):
+      1. Per-episode automatic speaker count selection (K in 1..max_speakers_per_episode)
+         via cosine silhouette score (separates even same-gender host & guests cleanly).
+      2. Cross-podcast agglomerative linking with must-not-link same-episode constraint:
+         automatically links a recurring host across 5-20+ podcasts even across mic/EQ changes,
+         while keeping distinct guests unique.
+      3. Labels voices with pitch-estimated gender tag: spk_01_F, spk_02_M, ...
+    """
+    episodes = db.list_episodes()
+    local_clusters: list[dict[str, Any]] = []
+    used_neural = False
+
+    for ep in episodes:
+        ep_id = ep["id"]
+        clips = db.list_clips(episode_id=ep_id, limit=100_000, offset=0)["items"]
+        if not clips:
+            continue
+
+        valid_ids: list[str] = []
+        valid_wavs: list[str] = []
+        valid_durs: list[float] = []
+        embs: list[np.ndarray] = []
+
+        for c in clips:
+            emb, is_neural = _extract_speaker_embedding(Path(c["wav_path"]), clip_id=c["id"])
+            if emb is not None:
+                used_neural = used_neural or is_neural
+                valid_ids.append(c["id"])
+                valid_wavs.append(c["wav_path"])
+                valid_durs.append(float(c["duration_sec"]))
+                embs.append(emb)
+
+        if not embs:
+            continue
+
+        X = np.stack(embs, axis=0)
+        best_k = 1
+        best_labels = np.zeros(len(embs), dtype=np.int32)
+        best_sil = 0.20 if used_neural else 0.14
+
+        if len(embs) >= 12:
+            for k in range(2, min(max_speakers_per_episode, len(embs) // 6) + 1):
+                lbls = _kmeans_cosine(X, k=k)
+                counts = [int(np.sum(lbls == j)) for j in range(k)]
+                if min(counts) < max(4, int(0.05 * len(embs))):
+                    continue
+                sil = _cosine_silhouette(X, lbls)
+                if sil > best_sil:
+                    best_sil = sil
+                    best_k = k
+                    best_labels = lbls
+
+        for j in range(best_k):
+            idxs = np.where(best_labels == j)[0]
+            if idxs.size == 0:
+                continue
+            centroid = X[idxs].mean(axis=0)
+            centroid = centroid / (np.linalg.norm(centroid) + 1e-9)
+            sample_idxs = idxs[np.linspace(0, idxs.size - 1, min(16, idxs.size)).astype(int)]
+            f0_vals: list[float] = []
+            for si in sample_idxs:
+                a, s_rate = sf.read(valid_wavs[si], dtype="float32")
+                if a.ndim > 1:
+                    a = np.mean(a, axis=1)
+                f0 = _estimate_pitch_hz(a, s_rate)
+                if f0 is not None:
+                    f0_vals.append(f0)
+            med_f0 = float(np.median(f0_vals)) if f0_vals else None
+            local_clusters.append(
+                {
+                    "episode_id": ep_id,
+                    "local_id": j,
+                    "centroid": centroid,
+                    "clip_ids": [valid_ids[i] for i in idxs],
+                    "duration_sec": sum(valid_durs[i] for i in idxs),
+                    "median_f0": med_f0,
+                }
+            )
+
+    if not local_clusters:
+        return {
+            "engine": "ecapa-tdnn" if used_neural else "acoustic-fallback",
+            "episodes_scanned": len(episodes),
+            "global_speakers": [],
+            "total_clips_labeled": 0,
+        }
+
+    # VoxCeleb ECAPA-TDNN same-speaker cosine sim is typically 0.55–0.85; different speakers < 0.30
+    merge_thr = (
+        cross_episode_merge_threshold
+        if cross_episode_merge_threshold is not None
+        else (0.50 if used_neural else 0.965)
+    )
+
+    groups: list[dict[str, Any]] = [
+        {"members": [lc], "episodes": {lc["episode_id"]}, "centroid": lc["centroid"].copy()}
+        for lc in local_clusters
+    ]
+
+    while len(groups) > 1:
+        best_pair: tuple[int, int] | None = None
+        best_sim = merge_thr
+        for i in range(len(groups)):
+            for j in range(i + 1, len(groups)):
+                if groups[i]["episodes"] & groups[j]["episodes"]:
+                    continue
+                sim = float(np.dot(groups[i]["centroid"], groups[j]["centroid"]))
+                if sim >= best_sim:
+                    best_sim = sim
+                    best_pair = (i, j)
+        if best_pair is None:
+            break
+        i, j = best_pair
+        merged_members = groups[i]["members"] + groups[j]["members"]
+        total_w = sum(m["duration_sec"] for m in merged_members) + 1e-9
+        new_c = sum(m["centroid"] * m["duration_sec"] for m in merged_members) / total_w
+        new_c = new_c / (np.linalg.norm(new_c) + 1e-9)
+        groups[i] = {
+            "members": merged_members,
+            "episodes": groups[i]["episodes"] | groups[j]["episodes"],
+            "centroid": new_c,
+        }
+        groups.pop(j)
+
+    groups.sort(key=lambda g: sum(m["duration_sec"] for m in g["members"]), reverse=True)
+    updates: list[tuple[str, str]] = []
+    summary: list[dict[str, Any]] = []
+
+    for rank, g in enumerate(groups, start=1):
+        f0s = [m["median_f0"] for m in g["members"] if m["median_f0"] is not None]
+        med_f0 = round(float(np.median(f0s)), 1) if f0s else None
+        gender_tag = "F" if (med_f0 is not None and med_f0 >= 165.0) else ("M" if med_f0 is not None else "U")
+        label = f"spk_{rank:02d}_{gender_tag}"
+        clip_ids = [cid for m in g["members"] for cid in m["clip_ids"]]
+        dur_sec = round(sum(m["duration_sec"] for m in g["members"]), 1)
+        for cid in clip_ids:
+            updates.append((label, cid))
+        summary.append(
+            {
+                "speaker": label,
+                "gender_est": gender_tag,
+                "median_f0_hz": med_f0,
+                "episodes_count": len(g["episodes"]),
+                "clips": len(clip_ids),
+                "duration_sec": dur_sec,
+            }
+        )
+
+    with db.connect() as conn:
+        conn.executemany("UPDATE clips SET speaker = ? WHERE id = ?", updates)
+
+    return {
+        "engine": "ecapa-tdnn" if used_neural else "acoustic-fallback",
+        "episodes_scanned": len(episodes),
+        "global_speakers": summary,
+        "total_clips_labeled": len(updates),
+    }
+
+
 def cluster_speakers(db: Database, n_speakers: int = 2, episode_id: str | None = None) -> dict[str, Any]:
-    """Cluster clips by voice acoustics into spk_0 (dominant), spk_1, ..., and update SQLite."""
     clips = db.list_clips(episode_id=episode_id, limit=100_000, offset=0)["items"]
     if len(clips) < n_speakers:
         return {"clustered": 0, "speakers": []}
@@ -93,7 +376,7 @@ def cluster_speakers(db: Database, n_speakers: int = 2, episode_id: str | None =
     valid_durs: list[float] = []
     embs: list[np.ndarray] = []
     for c in clips:
-        emb = _extract_speaker_embedding(Path(c["wav_path"]))
+        emb, _ = _extract_speaker_embedding(Path(c["wav_path"]), clip_id=c["id"])
         if emb is not None:
             valid_ids.append(c["id"])
             valid_durs.append(float(c["duration_sec"]))
@@ -105,7 +388,6 @@ def cluster_speakers(db: Database, n_speakers: int = 2, episode_id: str | None =
     X = np.stack(embs, axis=0)
     raw_labels = _kmeans_cosine(X, k=n_speakers)
 
-    # Sort cluster IDs so spk_0 is always the speaker with the most total audio duration
     dur_by_cluster: dict[int, float] = {}
     for lbl, dur in zip(raw_labels, valid_durs):
         dur_by_cluster[int(lbl)] = dur_by_cluster.get(int(lbl), 0.0) + dur
@@ -130,7 +412,6 @@ def cluster_speakers(db: Database, n_speakers: int = 2, episode_id: str | None =
 
 
 def bulk_filter_speaker(db: Database, keep_speaker: str) -> dict[str, Any]:
-    """Approve clips from keep_speaker (unless auto-flagged) and reject all other speakers."""
     with db.connect() as conn:
         cur_rej = conn.execute(
             "UPDATE clips SET status = 'rejected', reject_reason = 'other_speaker' WHERE speaker != ? AND status = 'approved'",
@@ -150,20 +431,15 @@ def bulk_filter_speaker(db: Database, keep_speaker: str) -> dict[str, Any]:
 def match_target_voice(
     db: Database,
     reference_clip_id: str,
-    threshold: float = 0.92,
+    threshold: float | None = None,
 ) -> dict[str, Any]:
-    """
-    Scale-safe multi-podcast voice isolation:
-    Compare every clip across ALL podcasts against a single reference clip's voiceprint.
-    Clips with cosine similarity >= threshold are labeled 'target_voice' (approved if clean);
-    all guests/other speakers are labeled 'other_voice' and rejected.
-    """
     ref_clip = db.get_clip(reference_clip_id)
     if not ref_clip:
         raise ValueError(f"Reference clip {reference_clip_id} not found")
-    ref_emb = _extract_speaker_embedding(Path(ref_clip["wav_path"]))
+    ref_emb, is_neural = _extract_speaker_embedding(Path(ref_clip["wav_path"]), clip_id=ref_clip["id"])
     if ref_emb is None:
         raise ValueError("Could not extract voiceprint from reference clip")
+    thr = threshold if threshold is not None else (0.45 if is_neural else 0.92)
 
     clips = db.list_clips(limit=100_000, offset=0)["items"]
     matched = 0
@@ -171,13 +447,12 @@ def match_target_voice(
     updates: list[tuple[str, str, str, str]] = []
 
     for c in clips:
-        emb = _extract_speaker_embedding(Path(c["wav_path"]))
+        emb, _ = _extract_speaker_embedding(Path(c["wav_path"]), clip_id=c["id"])
         if emb is None:
             continue
         sim = float(np.dot(ref_emb, emb))
-        if sim >= threshold:
+        if sim >= thr:
             matched += 1
-            # Restore if previously rejected only as other_speaker
             new_status = "approved" if c["reject_reason"] in ("", "other_speaker") else c["status"]
             new_reason = "" if c["reject_reason"] == "other_speaker" else c["reject_reason"]
             updates.append(("target_voice", new_status, new_reason, c["id"]))
@@ -194,8 +469,9 @@ def match_target_voice(
         )
 
     return {
+        "engine": "ecapa-tdnn" if is_neural else "acoustic-fallback",
         "reference_clip_id": reference_clip_id,
-        "threshold": threshold,
+        "threshold": thr,
         "matched_clips": matched,
         "rejected_other_clips": rejected,
     }

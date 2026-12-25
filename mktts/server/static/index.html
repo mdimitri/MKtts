@@ -135,14 +135,15 @@
         </div>
 
         <div class="speaker-bar">
-          <span class="muted" data-tip="For multi-person podcasts (host + guest), cluster voices offline by acoustic timbre so you can train a clean single-speaker TTS model.">Voice Isolation:</span>
-          <select id="spk-k" data-tip="Estimated number of distinct voices in your podcast episodes (usually 2 for host + guest).">
+          <span class="muted" data-tip="Automatically discovers speakers inside each podcast (no manual K needed) and merges recurring voices (like the host) across multiple podcasts for multi-speaker Male/Female TTS.">Voice Discovery:</span>
+          <button class="btn sm primary" id="btn-auto-spk" data-tip="Zero-input 2-stage clustering: detects speakers per episode, links recurring hosts across all podcasts, and labels voices with pitch-estimated gender (spk_01_F, spk_02_M, ...).">Auto-Discover &amp; Link Speakers</button>
+          <select id="spk-k" data-tip="Manual fixed-K fallback (only needed if you want to override automatic per-episode speaker discovery).">
             <option value="2" selected>2 speakers</option>
             <option value="3">3 speakers</option>
             <option value="4">4 speakers</option>
           </select>
-          <button class="btn sm" id="btn-cluster-spk" data-tip="Analyzes acoustic voiceprints across all clips and labels spk_0 (dominant voice), spk_1, etc. No external tokens needed.">Cluster Speakers</button>
-          <button class="btn sm warn" id="btn-keep-spk" data-tip="Approves clips belonging to the speaker currently selected in the Speaker filter (or spk_0) and rejects all other speakers for clean single-voice TTS.">Keep Only Selected Speaker</button>
+          <button class="btn sm" id="btn-cluster-spk" data-tip="Manual fixed-K clustering across all clips.">Manual Cluster</button>
+          <button class="btn sm warn" id="btn-keep-spk" data-tip="Optional single-speaker mode: keeps only the speaker selected in the Speaker filter and rejects all others. Leave all approved for Multi-Speaker Male/Female TTS.">Keep Only Selected</button>
           <span class="muted" style="margin-left:auto" data-tip="Click a clip row, then use keyboard shortcuts outside text boxes for rapid curation.">Shortcuts: <code>A</code> Approve+Next · <code>R</code> Reject+Next · <code>↑/↓</code> Navigate</span>
         </div>
 
@@ -342,6 +343,9 @@
           <div class="form-stack">
             <label data-tip="Select which saved model checkpoint (.pt or .onnx) to run inference with. ★BEST marks the checkpoint with the lowest held-out validation loss.">Checkpoint
               <select id="tester-ckpt" data-tip="Compare earlier vs later epochs by selecting different checkpoints and synthesizing the same Macedonian sentence."></select>
+            </label>
+            <label data-tip="Choose which trained speaker voice (Male _M or Female _F) to synthesize in. Populated automatically from the selected multi-speaker checkpoint.">Voice / Speaker (Male / Female)
+              <select id="tester-speaker" data-tip="Switch between discovered male (_M) and female (_F) voices learned by this multi-speaker checkpoint."></select>
             </label>
             <label data-tip="Phonetically balanced Macedonian test sentences covering unique Cyrillic sounds (ќ, ѓ, љ, њ, џ, ѕ), pauses, and question intonation.">Preset Phonetically Balanced MK Sentences
               <select id="tester-presets" data-tip="Selecting a preset copies it into the text box below for quick repeatable A/B testing across checkpoints."></select>

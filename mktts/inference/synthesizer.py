@@ -78,6 +78,7 @@ def synthesize_preview(
     text: str,
     run_id: str | None = None,
     checkpoint_id: str | None = None,
+    speaker: str | None = None,
     kind: str = "custom",
     ref_clip_id: str | None = None,
     out_dir: Path | None = None,
@@ -113,7 +114,7 @@ def synthesize_preview(
         from ..training.native_engine import synthesize_with_native_checkpoint
 
         dur, rtf = synthesize_with_native_checkpoint(
-            ckpt_path=ckpt_path, text=text, out_wav=out_wav
+            ckpt_path=ckpt_path, text=text, out_wav=out_wav, speaker=speaker
         )
     elif onnx_path and piper_bin:
         t0 = time.perf_counter()

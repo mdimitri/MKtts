@@ -18,7 +18,12 @@ from ..dataset.processor import (
     process_episode,
     scan_input_directory,
 )
-from ..dataset.speaker import bulk_filter_speaker, cluster_speakers, match_target_voice
+from ..dataset.speaker import (
+    auto_discover_speakers,
+    bulk_filter_speaker,
+    cluster_speakers,
+    match_target_voice,
+)
 from ..db import Database
 from ..inference.synthesizer import synthesize_preview
 from ..telemetry import sample_system_telemetry
@@ -101,6 +106,7 @@ class SynthesizeRequest(BaseModel):
     text: str
     run_id: str | None = None
     checkpoint_id: str | None = None
+    speaker: str | None = None
     kind: str = "custom"
     ref_clip_id: str | None = None
 
@@ -306,8 +312,48 @@ def api_process_all_pending() -> dict[str, Any]:
                 }
                 hub.broadcast_threadsafe({"type": "dataset_progress", **_processing_jobs[ep_id]})
 
+        # Automatically discover & link speakers across all episodes when batch finishes
+        try:
+            hub.broadcast_threadsafe(
+                {
+                    "type": "dataset_progress",
+                    "episode_id": "_all",
+                    "stage": "speakers",
+                    "pct": 95,
+                    "detail": "Auto-discovering & linking speakers across all podcasts...",
+                }
+            )
+            disc = auto_discover_speakers(db)
+            spk_str = ", ".join(
+                f"{s['speaker']} ({s['episodes_count']} ep, {s['clips']} clips)"
+                for s in disc["global_speakers"]
+            )
+            hub.broadcast_threadsafe(
+                {
+                    "type": "dataset_progress",
+                    "episode_id": "_all",
+                    "stage": "done",
+                    "pct": 100,
+                    "detail": f"Batch complete! Found {len(disc['global_speakers'])} speaker(s): {spk_str}",
+                }
+            )
+        except Exception:
+            pass
+
     threading.Thread(target=_batch_worker, daemon=True).start()
     return {"status": "started", "queued": len(pending)}
+
+
+@app.post("/api/dataset/auto-discover-speakers")
+def api_auto_discover_speakers(
+    max_per_episode: int = 3,
+    merge_threshold: float | None = None,
+) -> dict[str, Any]:
+    return auto_discover_speakers(
+        db,
+        max_speakers_per_episode=max(1, min(6, max_per_episode)),
+        cross_episode_merge_threshold=merge_threshold,
+    )
 
 
 @app.post("/api/dataset/cluster-speakers")
@@ -434,9 +480,29 @@ def api_tester_synthesize(req: SynthesizeRequest) -> dict[str, Any]:
         text=req.text.strip(),
         run_id=req.run_id,
         checkpoint_id=req.checkpoint_id,
+        speaker=req.speaker,
         kind=req.kind,
         ref_clip_id=req.ref_clip_id,
     )
+
+
+@app.get("/api/tester/checkpoint-speakers/{checkpoint_id}")
+def api_checkpoint_speakers(checkpoint_id: str) -> dict[str, Any]:
+    ckpts = {c["id"]: c for c in db.list_checkpoints()}
+    ckpt = ckpts.get(checkpoint_id)
+    if not ckpt:
+        return {"speakers": []}
+    p = Path(ckpt["path"])
+    if p.suffix == ".pt" and p.exists():
+        try:
+            import torch
+
+            payload = torch.load(str(p), map_location="cpu", weights_only=False)
+            spk_map = payload.get("speaker_to_id") or {"spk_0": 0}
+            return {"speakers": list(spk_map.keys())}
+        except Exception:
+            pass
+    return {"speakers": ["spk_0"]}
 
 
 @app.get("/api/tester/previews")
