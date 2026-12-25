@@ -63,20 +63,28 @@ if not exist "%PY_EXE%" (
     )
 )
 
-:: Check if core dependencies + PyTorch/Vocos/SpeechBrain are installed
-"%PY_EXE%" -c "import fastapi, uvicorn, psutil, soundfile, scipy, imageio_ffmpeg, yaml, torch, torchaudio, vocos, speechbrain" >nul 2>&1
-if errorlevel 1 (
-    echo [2/3] Installing MKtts workstation + CUDA training dependencies ...
+:: Check if requirements.txt changed or core dependencies are missing
+for /f "delims=" %%R in ('"%PY_EXE%" -c "import hashlib, pathlib; print(hashlib.sha256(pathlib.Path('requirements.txt').read_bytes()).hexdigest()[:16])" 2^>nul') do set "REQ_HASH=%%R"
+set "STAMP_FILE=%VENV_DIR%\.req_hash"
+set "OLD_HASH="
+if exist "%STAMP_FILE%" set /p OLD_HASH=<"%STAMP_FILE%"
+set "NEED_SYNC=0"
+if not "!OLD_HASH!"=="!REQ_HASH!" set "NEED_SYNC=1"
+"%PY_EXE%" -c "import fastapi, uvicorn, psutil, soundfile, scipy, imageio_ffmpeg, yaml, torch, torchaudio, vocos, speechbrain, numba, requests" >nul 2>&1
+if errorlevel 1 set "NEED_SYNC=1"
+
+if "!NEED_SYNC!"=="1" (
+    echo [2/3] Installing/syncing MKtts workstation + CUDA training dependencies ...
     where uv >nul 2>&1
     if !errorlevel! equ 0 (
         uv pip install --python "%PY_EXE%" -r requirements.txt
-        uv pip install --python "%PY_EXE%" torch torchaudio --index-url https://download.pytorch.org/whl/cu124
+        "%PY_EXE%" -c "import torch, torchaudio" >nul 2>&1 || uv pip install --python "%PY_EXE%" torch torchaudio --index-url https://download.pytorch.org/whl/cu124
         uv pip install --python "%PY_EXE%" vocos hyperpyyaml joblib sentencepiece requests
         uv pip install --python "%PY_EXE%" --no-deps speechbrain
     ) else (
         "%PY_EXE%" -m pip install --upgrade pip
         "%PY_EXE%" -m pip install -r requirements.txt
-        "%PY_EXE%" -m pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu124
+        "%PY_EXE%" -c "import torch, torchaudio" >nul 2>&1 || "%PY_EXE%" -m pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu124
         "%PY_EXE%" -m pip install vocos hyperpyyaml joblib sentencepiece requests
         "%PY_EXE%" -m pip install --no-deps speechbrain
     )
@@ -85,8 +93,9 @@ if errorlevel 1 (
         pause
         exit /b 1
     )
+    >"%STAMP_FILE%" echo !REQ_HASH!
 ) else (
-    echo [2/3] Dependencies + CUDA PyTorch + Vocos OK.
+    echo [2/3] Dependencies + CUDA PyTorch + Vocos + SpeechBrain + Numba OK.
 )
 
 echo [3/3] Starting MKtts backend + UI at %URL% ...

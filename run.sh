@@ -48,29 +48,40 @@ if [ ! -x "$PY_EXE" ]; then
     fi
 fi
 
-# 2. Install core + CUDA PyTorch + Vocos + SpeechBrain (without overwriting CUDA torch)
-if ! "$PY_EXE" -c "import fastapi, uvicorn, psutil, soundfile, scipy, imageio_ffmpeg, yaml, torch, torchaudio, vocos, speechbrain, numba, requests" >/dev/null 2>&1; then
-    echo "[2/3] Installing MKtts workstation + training dependencies ..."
+# 2. Install/sync dependencies (auto-reruns whenever requirements.txt changes after git pull)
+REQ_HASH="$("$PY_EXE" -c "import hashlib, pathlib; print(hashlib.sha256(pathlib.Path('requirements.txt').read_bytes()).hexdigest()[:16])" 2>/dev/null || echo none)"
+STAMP_FILE="$VENV_DIR/.req_hash"
+NEED_SYNC=0
+if [ ! -f "$STAMP_FILE" ] || [ "$(cat "$STAMP_FILE" 2>/dev/null)" != "$REQ_HASH" ]; then
+    NEED_SYNC=1
+fi
+if [ "$NEED_SYNC" -eq 1 ] || ! "$PY_EXE" -c "import fastapi, uvicorn, psutil, soundfile, scipy, imageio_ffmpeg, yaml, torch, torchaudio, vocos, speechbrain, numba, requests" >/dev/null 2>&1; then
+    echo "[2/3] Installing/syncing MKtts dependencies ..."
     TORCH_INDEX_ARGS=()
     if command -v nvidia-smi >/dev/null 2>&1; then
-        echo "      NVIDIA GPU detected — installing PyTorch CUDA 12.4..."
+        echo "      NVIDIA GPU detected — ensuring PyTorch CUDA 12.4..."
         TORCH_INDEX_ARGS=(--index-url https://download.pytorch.org/whl/cu124)
     else
-        echo "      No NVIDIA GPU detected — installing CPU PyTorch..."
+        echo "      No NVIDIA GPU detected — ensuring CPU PyTorch..."
     fi
 
     if command -v uv >/dev/null 2>&1; then
         uv pip install --python "$PY_EXE" -r requirements.txt
-        uv pip install --python "$PY_EXE" torch torchaudio "${TORCH_INDEX_ARGS[@]}"
+        if ! "$PY_EXE" -c "import torch, torchaudio" >/dev/null 2>&1; then
+            uv pip install --python "$PY_EXE" torch torchaudio "${TORCH_INDEX_ARGS[@]}"
+        fi
         uv pip install --python "$PY_EXE" vocos hyperpyyaml joblib sentencepiece requests
         uv pip install --python "$PY_EXE" --no-deps speechbrain
     else
         "$PY_EXE" -m pip install --upgrade pip
         "$PY_EXE" -m pip install -r requirements.txt
-        "$PY_EXE" -m pip install torch torchaudio "${TORCH_INDEX_ARGS[@]}"
+        if ! "$PY_EXE" -c "import torch, torchaudio" >/dev/null 2>&1; then
+            "$PY_EXE" -m pip install torch torchaudio "${TORCH_INDEX_ARGS[@]}"
+        fi
         "$PY_EXE" -m pip install vocos hyperpyyaml joblib sentencepiece requests
         "$PY_EXE" -m pip install --no-deps speechbrain
     fi
+    printf "%s" "$REQ_HASH" > "$STAMP_FILE"
 else
     echo "[2/3] Dependencies + PyTorch + Vocos + SpeechBrain + Numba OK."
 fi
