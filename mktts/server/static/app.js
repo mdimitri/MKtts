@@ -183,13 +183,29 @@
     }
     const isError = stage === "error";
     const isDone = stage === "done";
+    const isVal = stage === "validating";
     const isActive = !isError && !isDone && stage !== "idle";
 
-    dot.className = "gp-dot " + (isError ? "error" : isActive ? "active" : "idle");
-    taskEl.textContent = p.task || (isActive ? stage.toUpperCase() : "Idle — Ready");
+    dot.className = "gp-dot " + (isError ? "error" : isVal ? "validating" : isActive ? "active" : "idle");
+    epFill.classList.toggle("val-fill", isVal);
+    totFill.classList.toggle("val-fill", isVal);
+    batchEl.classList.toggle("val-badge", isVal);
+    taskEl.style.color = isVal ? "#fbbf24" : "";
+    taskEl.textContent = p.task || (isVal ? "VALIDATING" : isActive ? stage.toUpperCase() : "Idle — Ready");
     detEl.textContent = p.detail || "";
+    if ($("tel-run-status") && isVal) {
+      $("tel-run-status").textContent = "Validating";
+      $("tel-run-status").style.color = "#fbbf24";
+    } else if ($("tel-run-status") && isActive) {
+      $("tel-run-status").style.color = "";
+    }
 
-    if (p.batch_size && p.samples_total) {
+    if (isVal) {
+      batchEl.classList.remove("hidden");
+      batchEl.textContent = `VALIDATING · ${p.done ?? 0}/${p.total ?? "?"} val batches`;
+      epLbl.textContent = `Val Ep ${p.epoch ?? ""}`;
+      totLbl.textContent = `Total Ep ${p.epoch ?? ""}/${p.max_epochs ?? ""}`;
+    } else if (p.batch_size && p.samples_total) {
       batchEl.classList.remove("hidden");
       const eff = Number(p.batch_size) * Number(p.grad_accum || 1);
       batchEl.textContent = `BS ${p.batch_size}×${p.grad_accum || 1} (eff ${eff}) · ${p.samples_done}/${p.samples_total} samples`;

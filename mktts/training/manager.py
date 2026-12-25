@@ -692,8 +692,26 @@ class RunManager:
             if epoch % cur_val_int == 0 or epoch == max_epochs or epoch == 1:
                 model.eval()
                 val_tot, val_mel, val_mcd, n_val_b = 0.0, 0.0, 0.0, 0
+                total_val_batches = max(1, math.ceil(len(val_items) / batch_size))
+                val_total_pct = round(min(100.0, 100.0 * epoch / max(1, max_epochs)), 2)
+                self._emit(
+                    "job_progress",
+                    {
+                        "task": f"VALIDATING · Epoch {epoch}/{max_epochs}",
+                        "stage": "validating",
+                        "pct": val_total_pct,
+                        "epoch_pct": 0.0,
+                        "epoch": epoch,
+                        "max_epochs": max_epochs,
+                        "done": 0,
+                        "total": total_val_batches,
+                        "remaining": total_val_batches,
+                        "elapsed_sec": round(elapsed_prior + (time.time() - t0), 1),
+                        "detail": f"Validating held-out set ({len(val_items)} clips) & generating MK previews...",
+                    },
+                )
                 with torch.no_grad():
-                    for vb_idx in range(0, len(val_items), batch_size):
+                    for vb_i, vb_idx in enumerate(range(0, len(val_items), batch_size), start=1):
                         vbatch = val_items[vb_idx : vb_idx + batch_size]
                         toks, t_lens, mels, m_lens, spk_ids = collate(vbatch)
                         with torch.amp.autocast("cuda", enabled=use_amp, dtype=amp_dtype):
@@ -702,6 +720,22 @@ class RunManager:
                         val_mel += float(vl["loss_mel"].item())
                         val_mcd += float(vl["mcd_db"].item())
                         n_val_b += 1
+                        self._emit(
+                            "job_progress",
+                            {
+                                "task": f"VALIDATING · Epoch {epoch}/{max_epochs}",
+                                "stage": "validating",
+                                "pct": val_total_pct,
+                                "epoch_pct": round(100.0 * vb_i / total_val_batches, 1),
+                                "epoch": epoch,
+                                "max_epochs": max_epochs,
+                                "done": vb_i,
+                                "total": total_val_batches,
+                                "remaining": max(0, total_val_batches - vb_i),
+                                "elapsed_sec": round(elapsed_prior + (time.time() - t0), 1),
+                                "detail": f"Held-out validation batch {vb_i}/{total_val_batches} ({len(val_items)} clips)...",
+                            },
+                        )
 
                 val_tot = round(val_tot / max(1, n_val_b), 4)
                 val_mel = round(val_mel / max(1, n_val_b), 4)
