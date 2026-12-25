@@ -7,6 +7,9 @@
     activeRunId: null,
     runs: [],
     valClips: [],
+    lastMetrics: [],
+    lastTelemetry: [],
+    hiddenSeries: new Set(),
     compareIds: new Set(),
     charts: {},
   };
@@ -146,19 +149,26 @@
     return { labels, counts };
   }
 
-  // ---- Global Persistent Visual Progress Dock ----
+  // ---- Global Persistent Dual Visual Progress Dock ----
   function renderGlobalProgress(p) {
     const dot = $("gp-dot");
     const taskEl = $("gp-task");
     const detEl = $("gp-detail");
-    const cntEl = $("gp-counts");
+    const batchEl = $("gp-batch-info");
     const etaEl = $("gp-eta");
-    const pctEl = $("gp-pct");
-    const fillEl = $("gp-fill");
+    const epLbl = $("gp-ep-lbl");
+    const epFill = $("gp-ep-fill");
+    const epPctEl = $("gp-ep-pct");
+    const totLbl = $("gp-tot-lbl");
+    const totFill = $("gp-fill");
+    const totPctEl = $("gp-pct");
     if (!dot || !p) return;
 
     const stage = p.stage || "idle";
-    const pct = Math.max(0, Math.min(100, Number(p.pct || 0)));
+    const totPct = Math.max(0, Math.min(100, Number(p.pct || 0)));
+    const epPct = p.epoch_pct !== undefined && p.epoch_pct !== null
+      ? Math.max(0, Math.min(100, Number(p.epoch_pct)))
+      : totPct;
     const isError = stage === "error";
     const isDone = stage === "done";
     const isActive = !isError && !isDone && stage !== "idle";
@@ -166,17 +176,31 @@
     dot.className = "gp-dot " + (isError ? "error" : isActive ? "active" : "idle");
     taskEl.textContent = p.task || (isActive ? stage.toUpperCase() : "Idle — Ready");
     detEl.textContent = p.detail || "";
-    pctEl.textContent = `${pct.toFixed(pct % 1 === 0 ? 0 : 1)}%`;
-    fillEl.style.width = `${pct}%`;
 
-    if (p.total !== undefined && p.total !== null && Number(p.total) > 0) {
+    if (p.batch_size && p.samples_total) {
+      batchEl.classList.remove("hidden");
+      const eff = Number(p.batch_size) * Number(p.grad_accum || 1);
+      batchEl.textContent = `BS ${p.batch_size}×${p.grad_accum || 1} (eff ${eff}) · ${p.samples_done}/${p.samples_total} samples`;
+      epLbl.textContent = `Ep ${p.epoch}/${p.max_epochs}`;
+      totLbl.textContent = `Total (${p.remaining ?? 0} left)`;
+    } else if (p.total && Number(p.total) > 0) {
+      batchEl.classList.remove("hidden");
       const done = Number(p.done ?? 0);
       const total = Number(p.total);
       const rem = p.remaining !== undefined ? Number(p.remaining) : Math.max(0, total - done);
-      cntEl.textContent = `${done}/${total} done · ${rem} remaining`;
+      batchEl.textContent = `${done}/${total} done · ${rem} left`;
+      epLbl.textContent = "Stage";
+      totLbl.textContent = "Overall";
     } else {
-      cntEl.textContent = isDone ? "Completed" : isError ? "Failed" : "—";
+      batchEl.classList.add("hidden");
+      epLbl.textContent = "Epoch";
+      totLbl.textContent = "Total";
     }
+
+    epFill.style.width = `${epPct}%`;
+    epPctEl.textContent = `${epPct.toFixed(epPct % 1 === 0 ? 0 : 1)}%`;
+    totFill.style.width = `${totPct}%`;
+    totPctEl.textContent = `${totPct.toFixed(totPct % 1 === 0 ? 0 : 1)}%`;
 
     const parts = [];
     if (p.elapsed_sec !== undefined && p.elapsed_sec !== null) parts.push(`Elapsed ${fmtTime(p.elapsed_sec)}`);
@@ -591,46 +615,177 @@
     const pct = Math.min(100, Math.round(((r.current_epoch || 0) / Math.max(1, r.max_epochs || 1)) * 100));
     const fill = $("rc-progress-fill");
     if (fill) fill.style.width = `${pct}%`;
+    const valEveryInput = $("rc-val-every");
+    if (valEveryInput && r.config?.val_check_interval_epochs) {
+      valEveryInput.value = r.config.val_check_interval_epochs;
+    }
     $("btn-run-report").href = `/api/runs/${runId}/report`;
 
     const logEl = $("run-logs");
     logEl.textContent = (data.logs || []).join("\n");
     logEl.scrollTop = logEl.scrollHeight;
 
-    renderRunCharts(data.metrics || [], data.telemetry || []);
+    state.lastMetrics = data.metrics || [];
+    state.lastTelemetry = data.telemetry || [];
+    renderRunCharts(state.lastMetrics, state.lastTelemetry);
+  }
+
+  function downsampleBuckets(items, maxPts) {
+    if (!maxPts || maxPts <= 0 || items.length <= maxPts) return items;
+    const bucketSize = items.length / maxPts;
+    const out = [];
+    for (let i = 0; i < maxPts; i++) {
+      const lo = Math.floor(i * bucketSize);
+      const hi = Math.max(lo + 1, Math.floor((i + 1) * bucketSize));
+      const slice = items.slice(lo, hi);
+      const avg = (k) => {
+        const vals = slice.map((x) => x[k]).filter((v) => v !== null && v !== undefined && !Number.isNaN(Number(v)));
+        return vals.length ? vals.reduce((a, b) => a + Number(b), 0) / vals.length : null;
+      };
+      const last = slice[slice.length - 1];
+      out.push({
+        step: last.step,
+        epoch: last.epoch,
+        ts: last.ts,
+        loss_total: avg("loss_total"),
+        loss_mel: avg("loss_mel"),
+        loss_dur: avg("loss_dur"),
+        loss_kl: avg("loss_kl"),
+        gpu_util: avg("gpu_util"),
+        cpu_util: avg("cpu_util"),
+        gpu_temp_c: avg("gpu_temp_c"),
+        gpu_mem_used_mb: avg("gpu_mem_used_mb"),
+      });
+    }
+    return out;
+  }
+
+  function emaSmooth(values, alpha) {
+    if (!alpha || alpha <= 0) return values;
+    const out = [];
+    let acc = null;
+    for (const v of values) {
+      if (v === null || v === undefined || Number.isNaN(v)) {
+        out.push(null);
+        continue;
+      }
+      acc = acc === null ? v : alpha * acc + (1 - alpha) * v;
+      out.push(Number(acc.toFixed(4)));
+    }
+    return out;
   }
 
   function renderRunCharts(metrics, telemetry) {
-    const trainM = metrics.filter((m) => m.split === "train");
+    const smooth = Number($("ct-smooth")?.value ?? 0.75);
+    const showRaw = Boolean($("ct-show-raw")?.checked ?? true);
+    const yScaleType = $("ct-yscale")?.value || "linear";
+    const yMaxStr = $("ct-ymax")?.value || "auto80";
+    const maxPts = Number($("ct-maxpts")?.value ?? 250);
+
+    const trainAll = metrics.filter((m) => m.split === "train");
     const valM = metrics.filter((m) => m.split === "val");
+    const trainM = downsampleBuckets(trainAll, maxPts);
+    const telM = downsampleBuckets(telemetry, maxPts);
+
+    const seriesDefs = [
+      { key: "loss_total", label: "Train Total", color: "#38bdf8" },
+      { key: "loss_mel", label: "Train Mel", color: "#818cf8" },
+      { key: "loss_dur", label: "Train Dur", color: "#a78bfa" },
+      { key: "loss_kl", label: "Train Flow", color: "#34d399" },
+    ];
+
+    const lossDatasets = [];
+    const last80Vals = [];
+    for (const s of seriesDefs) {
+      const rawVals = trainM.map((m) => m[s.key]);
+      const smoothVals = emaSmooth(rawVals, smooth);
+      const plottedVals = smooth > 0 ? smoothVals : rawVals;
+      const isHidden = state.hiddenSeries.has(s.label);
+      if (!isHidden && plottedVals.length) {
+        const startIdx = Math.floor(plottedVals.length * 0.2);
+        for (let i = startIdx; i < plottedVals.length; i++) {
+          const v = plottedVals[i];
+          if (v !== null && v !== undefined && !Number.isNaN(v)) last80Vals.push(Number(v));
+        }
+      }
+      if (smooth > 0 && showRaw) {
+        lossDatasets.push({
+          label: `${s.label} (raw)`,
+          data: trainM.map((m, i) => ({ x: m.step, y: rawVals[i] })),
+          borderColor: s.color + "38",
+          borderWidth: 1,
+          tension: 0.1,
+          pointRadius: 0,
+          hidden: isHidden,
+        });
+      }
+      lossDatasets.push({
+        label: s.label,
+        data: trainM.map((m, i) => ({ x: m.step, y: plottedVals[i] })),
+        borderColor: s.color,
+        borderWidth: 2,
+        tension: 0.25,
+        pointRadius: 0,
+        hidden: isHidden,
+      });
+    }
+
+    if (valM.length) {
+      const valHidden = state.hiddenSeries.has("Val Total");
+      if (!valHidden) {
+        const vStart = Math.floor(valM.length * 0.2);
+        for (let i = vStart; i < valM.length; i++) {
+          const v = valM[i].loss_total;
+          if (v !== null && v !== undefined && !Number.isNaN(v)) last80Vals.push(Number(v));
+        }
+      }
+      lossDatasets.push({
+        label: "Val Total",
+        data: valM.map((v) => ({ x: v.step, y: v.loss_total })),
+        borderColor: "#f59e0b",
+        backgroundColor: "#f59e0b",
+        borderWidth: 2.2,
+        pointRadius: 4,
+        tension: 0.15,
+        hidden: valHidden,
+      });
+    }
+
+    let yMax;
+    if (yMaxStr === "auto80") {
+      if (last80Vals.length) {
+        yMax = Number((Math.max(...last80Vals) * 1.2).toFixed(3));
+      }
+    } else if (yMaxStr !== "auto") {
+      yMax = Number(yMaxStr);
+    }
 
     makeOrUpdateChart("losses", "chart-losses", {
       type: "line",
-      data: {
-        labels: trainM.map((m) => `s${m.step}`),
-        datasets: [
-          { label: "Train Total", data: trainM.map((m) => m.loss_total), borderColor: "#38bdf8", tension: 0.25, pointRadius: 0 },
-          { label: "Train Mel", data: trainM.map((m) => m.loss_mel), borderColor: "#818cf8", tension: 0.25, pointRadius: 0 },
-          { label: "Train Dur", data: trainM.map((m) => m.loss_dur), borderColor: "#a78bfa", tension: 0.25, pointRadius: 0 },
-          { label: "Train KL", data: trainM.map((m) => m.loss_kl), borderColor: "#34d399", tension: 0.25, pointRadius: 0 },
-          {
-            label: "Val Total",
-            data: trainM.map((tm) => {
-              const hit = valM.find((v) => v.step === tm.step);
-              return hit ? hit.loss_total : null;
-            }),
-            borderColor: "#f59e0b",
-            backgroundColor: "#f59e0b",
-            spanGaps: true,
-            pointRadius: 4,
-          },
-        ],
-      },
+      data: { datasets: lossDatasets },
       options: {
         responsive: true,
         maintainAspectRatio: false,
-        plugins: { legend: { labels: { color: "#cbd5e1" } } },
-        scales: { x: { ticks: { color: "#8fa3bf" } }, y: { ticks: { color: "#8fa3bf" } } },
+        parsing: false,
+        interaction: { mode: "nearest", axis: "x", intersect: false },
+        plugins: {
+          legend: {
+            labels: {
+              color: "#cbd5e1",
+              filter: (item) => !item.text.endsWith("(raw)"),
+            },
+            onClick: (e, legendItem, legend) => {
+              const label = legendItem.text;
+              if (state.hiddenSeries.has(label)) state.hiddenSeries.delete(label);
+              else state.hiddenSeries.add(label);
+              renderRunCharts(state.lastMetrics, state.lastTelemetry);
+            },
+          },
+        },
+        scales: {
+          x: { type: "linear", title: { display: true, text: "Step", color: "#8fa3bf" }, ticks: { color: "#8fa3bf" } },
+          y: { type: yScaleType, max: yMax, ticks: { color: "#8fa3bf" } },
+        },
       },
     });
 
@@ -646,6 +801,7 @@
       options: {
         responsive: true,
         maintainAspectRatio: false,
+        interaction: { mode: "index", intersect: false },
         plugins: { legend: { labels: { color: "#cbd5e1" } } },
         scales: {
           x: { ticks: { color: "#8fa3bf" } },
@@ -658,17 +814,18 @@
     makeOrUpdateChart("telemetry", "chart-telemetry", {
       type: "line",
       data: {
-        labels: telemetry.map((t) => new Date(t.ts * 1000).toLocaleTimeString()),
+        labels: telM.map((t) => new Date(t.ts * 1000).toLocaleTimeString()),
         datasets: [
-          { label: "GPU %", data: telemetry.map((t) => t.gpu_util), borderColor: "#38bdf8", tension: 0.2, pointRadius: 0 },
-          { label: "CPU %", data: telemetry.map((t) => t.cpu_util), borderColor: "#a78bfa", tension: 0.2, pointRadius: 0 },
-          { label: "GPU Temp °C", data: telemetry.map((t) => t.gpu_temp_c), borderColor: "#f59e0b", tension: 0.2, pointRadius: 0 },
-          { label: "VRAM (GB x10)", data: telemetry.map((t) => Number(((t.gpu_mem_used_mb || 0) / 102.4).toFixed(1))), borderColor: "#22c55e", tension: 0.2, pointRadius: 0 },
+          { label: "GPU %", data: telM.map((t) => t.gpu_util), borderColor: "#38bdf8", tension: 0.2, pointRadius: 0 },
+          { label: "CPU %", data: telM.map((t) => t.cpu_util), borderColor: "#a78bfa", tension: 0.2, pointRadius: 0 },
+          { label: "GPU Temp °C", data: telM.map((t) => t.gpu_temp_c), borderColor: "#f59e0b", tension: 0.2, pointRadius: 0 },
+          { label: "VRAM (GB ×10)", data: telM.map((t) => Number(((t.gpu_mem_used_mb || 0) / 102.4).toFixed(1))), borderColor: "#22c55e", tension: 0.2, pointRadius: 0 },
         ],
       },
       options: {
         responsive: true,
         maintainAspectRatio: false,
+        interaction: { mode: "index", intersect: false },
         plugins: { legend: { labels: { color: "#cbd5e1" } } },
         scales: { x: { ticks: { color: "#8fa3bf" } }, y: { min: 0, max: 100, ticks: { color: "#8fa3bf" } } },
       },
@@ -755,6 +912,31 @@
     } catch (err) {
       toast(err.message);
     }
+  });
+
+  $("btn-set-val-every").addEventListener("click", async () => {
+    if (!state.selectedRunId) return toast("Select a run first.");
+    const n = Math.max(1, Number($("rc-val-every").value || 5));
+    try {
+      await api(`/api/runs/${state.selectedRunId}`, {
+        method: "PATCH",
+        body: JSON.stringify({ val_check_interval_epochs: n }),
+      });
+      toast(`Validation & checkpoint interval updated to every ${n} epoch(s).`);
+    } catch (err) {
+      toast(`Update failed: ${err.message}`);
+    }
+  });
+
+  // Live Chart Interactive Toolbar listeners
+  ["ct-smooth", "ct-show-raw", "ct-yscale", "ct-ymax", "ct-maxpts"].forEach((id) => {
+    const el = $(id);
+    if (!el) return;
+    el.addEventListener("input", () => {
+      if (id === "ct-smooth") $("ct-smooth-val").textContent = Number(el.value).toFixed(2);
+      renderRunCharts(state.lastMetrics, state.lastTelemetry);
+    });
+    el.addEventListener("change", () => renderRunCharts(state.lastMetrics, state.lastTelemetry));
   });
 
   // ---- Macedonian Quality Tester Tab ----

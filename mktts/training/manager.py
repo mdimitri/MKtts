@@ -47,6 +47,23 @@ class RunManager:
         self._active_proc: subprocess.Popen[str] | None = None
         self._active_thread: threading.Thread | None = None
         self._log_buffers: dict[str, list[str]] = {}
+        self._live_val_interval: dict[str, int] = {}
+
+    def set_val_interval(self, run_id: str, val_interval: int) -> dict[str, Any] | None:
+        val_interval = max(1, min(500, int(val_interval)))
+        self._live_val_interval[run_id] = val_interval
+        run = self.db.get_run(run_id)
+        if not run:
+            return None
+        cfg = dict(run.get("config") or {})
+        cfg["val_check_interval_epochs"] = val_interval
+        cfg["checkpoint_every_epochs"] = val_interval
+        with self.db.connect() as conn:
+            conn.execute(
+                "UPDATE runs SET config_json = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(cfg, ensure_ascii=False), time.time(), run_id),
+            )
+        return self.db.get_run(run_id)
 
     def _emit(self, event_type: str, payload: dict[str, Any]) -> None:
         if self.broadcast_cb:
@@ -590,21 +607,39 @@ class RunManager:
                         {"current_epoch": epoch, "current_step": step, "elapsed_sec": elapsed, "eta_sec": eta},
                     )
                     self._emit("run_metric", {"run_id": run_id, "elapsed_sec": elapsed, "eta_sec": eta, **metric})
-                    steps_per_ep = max(1, math.ceil(math.ceil(len(train_items) / batch_size) / grad_accum))
-                    total_steps_est = max(step, max_epochs * steps_per_ep)
-                    pct_train = round(min(100.0, 100.0 * ((epoch - 1) + (b_idx + len(batch)) / max(1, len(train_items))) / max(1, max_epochs)), 1)
+                    samples_done = min(len(train_items), b_idx + len(batch))
+                    samples_total = max(1, len(train_items))
+                    epoch_pct = round(100.0 * samples_done / samples_total, 1)
+                    total_pct = round(min(100.0, 100.0 * ((epoch - 1) + samples_done / samples_total) / max(1, max_epochs)), 2)
+                    batches_done = (b_idx // batch_size) + 1
+                    batches_total = max(1, math.ceil(samples_total / batch_size))
+                    cur_val_int = self._live_val_interval.get(run_id, val_interval)
                     self._emit(
                         "job_progress",
                         {
                             "task": f"Training {run['name']}",
                             "stage": "training",
-                            "pct": pct_train,
-                            "done": epoch,
+                            "pct": total_pct,
+                            "epoch_pct": epoch_pct,
+                            "epoch": epoch,
+                            "max_epochs": max_epochs,
+                            "samples_done": samples_done,
+                            "samples_total": samples_total,
+                            "batch_size": batch_size,
+                            "grad_accum": grad_accum,
+                            "batches_done": batches_done,
+                            "batches_total": batches_total,
+                            "val_interval": cur_val_int,
+                            "done": epoch - 1,
                             "total": max_epochs,
                             "remaining": max(0, max_epochs - epoch),
                             "elapsed_sec": elapsed,
                             "eta_sec": eta,
-                            "detail": f"Epoch {epoch}/{max_epochs} ({max(0, max_epochs - epoch)} ep left) · Step {step}/{total_steps_est} · Loss {metric['loss_total']:.4f}",
+                            "detail": (
+                                f"Epoch {epoch}/{max_epochs} · Samples {samples_done}/{samples_total} "
+                                f"· Batch {batches_done}/{batches_total} (BS={batch_size}×{grad_accum}={batch_size * grad_accum}) "
+                                f"· Loss {metric['loss_total']:.4f}"
+                            ),
                         },
                     )
 
@@ -622,8 +657,9 @@ class RunManager:
                 self._emit("run_status", {"run_id": run_id, "status": final_status})
                 return
 
-            # Held-out validation
-            if epoch % val_interval == 0 or epoch == max_epochs or epoch == 1:
+            # Held-out validation (respects live-updated val_check_interval_epochs!)
+            cur_val_int = self._live_val_interval.get(run_id, val_interval)
+            if epoch % cur_val_int == 0 or epoch == max_epochs or epoch == 1:
                 model.eval()
                 val_tot, val_mel, val_mcd, n_val_b = 0.0, 0.0, 0.0, 0
                 with torch.no_grad():

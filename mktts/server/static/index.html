@@ -48,22 +48,30 @@
       </div>
     </header>
 
-    <!-- Persistent Global Progress Dock -->
-    <div class="global-progress-dock" id="global-progress-dock" data-tip="Always-on live progress tracker for episode slicing, ECAPA-TDNN speaker discovery, Vocos mel caching, and GPU training (shows done, remaining, %, elapsed, and ETA).">
-      <div class="gp-top">
+    <!-- Persistent Dual Global Progress Dock (Current Epoch / Step + Overall Total) -->
+    <div class="global-progress-dock" id="global-progress-dock" data-tip="Always-on dual progress tracker: Top bar = current epoch/stage (with exact sample count & batch size); Bottom bar = total run progress & ETA.">
+      <div class="gp-row">
         <div class="gp-left">
           <span class="gp-dot idle" id="gp-dot"></span>
           <strong id="gp-task">Idle — Ready</strong>
           <span class="gp-detail" id="gp-detail">Drop podcasts into D:\MKtts\input\ or start training.</span>
         </div>
         <div class="gp-right">
-          <span id="gp-counts" class="gp-mono">—</span>
+          <span id="gp-batch-info" class="gp-badge hidden" data-tip="Micro batch size × gradient accumulation = effective batch size, plus samples processed in current epoch.">BS —</span>
           <span id="gp-eta" class="gp-mono">ETA —</span>
-          <strong id="gp-pct" class="gp-pct">0%</strong>
         </div>
       </div>
-      <div class="gp-track">
-        <div class="gp-fill" id="gp-fill"></div>
+      <div class="gp-bars-grid">
+        <div class="gp-bar-item" data-tip="Progress inside the current epoch (samples done / total samples in epoch) or current job stage.">
+          <span class="gp-bar-lbl" id="gp-ep-lbl">Epoch</span>
+          <div class="gp-track"><div class="gp-fill ep-fill" id="gp-ep-fill"></div></div>
+          <span class="gp-pct" id="gp-ep-pct">0%</span>
+        </div>
+        <div class="gp-bar-item" data-tip="Overall progress across all epochs (epochs done / total epochs) or overall batch job.">
+          <span class="gp-bar-lbl" id="gp-tot-lbl">Total</span>
+          <div class="gp-track"><div class="gp-fill" id="gp-fill"></div></div>
+          <span class="gp-pct" id="gp-pct">0%</span>
+        </div>
       </div>
     </div>
 
@@ -314,6 +322,9 @@
                   <button class="btn sm success" id="btn-run-resume" data-tip="Resume from latest saved checkpoint and optimizer state.">Resume</button>
                   <button class="btn sm danger" id="btn-run-stop" data-tip="Stop active run and save checkpoint.">Stop</button>
                   <a class="btn sm" id="btn-run-report" href="#" target="_blank" data-tip="Download full JSON experiment report.">Export JSON</a>
+                  <span class="muted" style="margin-left:auto" data-tip="Change how often held-out validation + checkpointing runs (takes effect live on the selected/active run!).">Val every</span>
+                  <input type="number" id="rc-val-every" value="5" min="1" max="100" style="width:54px" data-tip="Validate & save checkpoint every N epochs." />
+                  <button class="btn sm" id="btn-set-val-every" data-tip="Apply new validation interval (epochs) to the selected run immediately.">Set</button>
                 </div>
                 <div class="log-box fill-scroll" id="run-logs" data-tip="Live streaming training log."></div>
               </div>
@@ -323,6 +334,43 @@
 
         <!-- ==================== VIEW 4: LIVE CHARTS ==================== -->
         <section id="tab-charts" class="tab-panel">
+          <div class="chart-toolbar" data-tip="Interactive TensorBoard-style controls for the Loss & Quality charts below. Click any series name in a chart legend to show/hide that line.">
+            <label class="ct-item" data-tip="Exponential Moving Average (EMA) smoothing factor (0 = raw only, 0.85 = smooth trendline).">
+              Smoothing: <strong id="ct-smooth-val">0.75</strong>
+              <input type="range" id="ct-smooth" min="0" max="0.96" step="0.02" value="0.75" style="width:110px" />
+            </label>
+            <label class="ct-item" data-tip="Overlay faint raw noisy curves behind the bold smoothed trendlines.">
+              <input type="checkbox" id="ct-show-raw" checked /> Show Raw Faint
+            </label>
+            <label class="ct-item" data-tip="Switch vertical axis between Linear and Logarithmic (Log makes late-training loss drops much easier to see).">
+              Y-Scale:
+              <select id="ct-yscale">
+                <option value="linear" selected>Linear</option>
+                <option value="logarithmic">Logarithmic</option>
+              </select>
+            </label>
+            <label class="ct-item" data-tip="Default auto-scales Y-Max to 1.2× the max loss in the last 80% of plotted samples so early Epoch-1 spikes don't squash late training curves.">
+              Y-Max:
+              <select id="ct-ymax">
+                <option value="auto80" selected>Auto (Last 80% ×1.2)</option>
+                <option value="auto">Auto (Full)</option>
+                <option value="3.0">3.0</option>
+                <option value="2.0">2.0</option>
+                <option value="1.5">1.5</option>
+                <option value="1.0">1.0</option>
+              </select>
+            </label>
+            <label class="ct-item" data-tip="Bucket-averages long runs down to at most N plotted points so charts stay crisp and 60fps even after 50,000 steps.">
+              Max Points:
+              <select id="ct-maxpts">
+                <option value="150">150</option>
+                <option value="250" selected>250</option>
+                <option value="500">500</option>
+                <option value="0">All (Raw)</option>
+              </select>
+            </label>
+            <span class="muted" style="margin-left:auto" data-tip="Click any colored label in the chart legend to toggle individual lines on/off.">Tip: Click legend items to show/hide lines</span>
+          </div>
           <div class="charts-dashboard-grid fill-row">
             <div class="card flex-card">
               <div class="card-head">

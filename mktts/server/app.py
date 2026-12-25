@@ -116,6 +116,7 @@ class UpdateRunMeta(BaseModel):
     name: str | None = None
     notes: str | None = None
     tags: str | None = None
+    val_check_interval_epochs: int | None = None
 
 
 class SynthesizeRequest(BaseModel):
@@ -462,7 +463,11 @@ def api_get_run(run_id: str) -> dict[str, Any]:
 
 @app.patch("/api/runs/{run_id}")
 def api_update_run(run_id: str, payload: UpdateRunMeta) -> dict[str, Any]:
-    updated = db.update_run(run_id, payload.model_dump(exclude_none=True))
+    data = payload.model_dump(exclude_none=True)
+    val_int = data.pop("val_check_interval_epochs", None)
+    updated = db.update_run(run_id, data) if data else db.get_run(run_id)
+    if val_int is not None:
+        updated = run_manager.set_val_interval(run_id, val_int)
     if not updated:
         raise HTTPException(status_code=404, detail="Run not found")
     return updated
