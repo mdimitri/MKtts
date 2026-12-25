@@ -143,6 +143,44 @@
     return { labels, counts };
   }
 
+  // ---- Global Persistent Visual Progress Dock ----
+  function renderGlobalProgress(p) {
+    const dot = $("gp-dot");
+    const taskEl = $("gp-task");
+    const detEl = $("gp-detail");
+    const cntEl = $("gp-counts");
+    const etaEl = $("gp-eta");
+    const pctEl = $("gp-pct");
+    const fillEl = $("gp-fill");
+    if (!dot || !p) return;
+
+    const stage = p.stage || "idle";
+    const pct = Math.max(0, Math.min(100, Number(p.pct || 0)));
+    const isError = stage === "error";
+    const isDone = stage === "done";
+    const isActive = !isError && !isDone && stage !== "idle";
+
+    dot.className = "gp-dot " + (isError ? "error" : isActive ? "active" : "idle");
+    taskEl.textContent = p.task || (isActive ? stage.toUpperCase() : "Idle — Ready");
+    detEl.textContent = p.detail || "";
+    pctEl.textContent = `${pct.toFixed(pct % 1 === 0 ? 0 : 1)}%`;
+    fillEl.style.width = `${pct}%`;
+
+    if (p.total !== undefined && p.total !== null && Number(p.total) > 0) {
+      const done = Number(p.done ?? 0);
+      const total = Number(p.total);
+      const rem = p.remaining !== undefined ? Number(p.remaining) : Math.max(0, total - done);
+      cntEl.textContent = `${done}/${total} done · ${rem} remaining`;
+    } else {
+      cntEl.textContent = isDone ? "Completed" : isError ? "Failed" : "—";
+    }
+
+    const parts = [];
+    if (p.elapsed_sec !== undefined && p.elapsed_sec !== null) parts.push(`Elapsed ${fmtTime(p.elapsed_sec)}`);
+    if (p.eta_sec !== undefined && p.eta_sec !== null && isActive) parts.push(`Remaining ${fmtTime(p.eta_sec)}`);
+    etaEl.textContent = parts.length ? parts.join(" · ") : (isDone ? "Done" : "ETA —");
+  }
+
   // ---- Top Telemetry ----
   function updateTelemetryUI(t) {
     if (!t) return;
@@ -323,14 +361,15 @@
     else toast(`Queued ${res.queued} pending episode(s) for processing...`);
   });
   $("btn-auto-spk").addEventListener("click", async () => {
-    toast("Auto-discovering per-episode speakers & linking recurring hosts across all podcasts...");
+    renderGlobalProgress({
+      task: "Speaker Discovery (ECAPA-TDNN)",
+      stage: "loading",
+      pct: 2,
+      detail: "Starting ECAPA-TDNN cross-podcast speaker discovery...",
+    });
     try {
-      const res = await api("/api/dataset/auto-discover-speakers", { method: "POST" });
-      const summary = (res.global_speakers || [])
-        .map((s) => `${s.speaker} (${s.episodes_count}ep, ${s.clips} clips, ${fmtTime(s.duration_sec)})`)
-        .join(" | ");
-      toast(`Found ${res.global_speakers.length} global speaker(s): ${summary}`, 7000);
-      await refreshDataset();
+      await api("/api/dataset/auto-discover-speakers", { method: "POST" });
+      toast("ECAPA-TDNN speaker discovery started — watch the top progress bar.");
     } catch (err) {
       toast(`Auto-discover failed: ${err.message}`);
     }
@@ -929,13 +968,19 @@
       const msg = JSON.parse(ev.data);
       if (msg.type === "system_telemetry") {
         updateTelemetryUI(msg);
-      } else if (msg.type === "dataset_progress") {
-        const banner = $("dataset-progress");
-        banner.classList.remove("hidden");
-        banner.textContent = `[${msg.stage.toUpperCase()} ${Math.round(msg.pct || 0)}%] ${msg.detail || ""}`;
+      } else if (msg.type === "job_progress") {
+        renderGlobalProgress(msg);
         if (msg.stage === "done" || msg.stage === "error") {
           refreshDataset();
-          setTimeout(() => banner.classList.add("hidden"), 5000);
+        }
+      } else if (msg.type === "dataset_progress") {
+        renderGlobalProgress(msg);
+        const banner = $("dataset-progress");
+        banner.classList.remove("hidden");
+        banner.textContent = `[${(msg.stage || "JOB").toUpperCase()} ${Math.round(msg.pct || 0)}%] ${msg.detail || ""}`;
+        if (msg.stage === "done" || msg.stage === "error") {
+          refreshDataset();
+          setTimeout(() => banner.classList.add("hidden"), 6000);
         }
       } else if (msg.type === "run_log" && msg.run_id === state.selectedRunId) {
         const logEl = $("run-logs");
@@ -960,6 +1005,9 @@
   async function init() {
     const sys = await api("/api/system");
     updateTelemetryUI({ ...sys.telemetry, active_run_id: sys.active_run_id });
+    if (sys.progress && sys.progress.stage && sys.progress.stage !== "idle") {
+      renderGlobalProgress(sys.progress);
+    }
     $("git-badge").textContent = `git: ${sys.git.git_commit}${sys.git.git_dirty ? "*" : ""}`;
     const mkflowInfo = sys.runners?.mkflow;
     const piperInfo = sys.runners?.piper;

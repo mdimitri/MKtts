@@ -47,6 +47,25 @@
     </div>
   </header>
 
+  <!-- Persistent Global Progress Dock (Always Visible Across All Tabs) -->
+  <div class="global-progress-dock" id="global-progress-dock" data-tip="Always-on live progress tracker for episode slicing, ECAPA-TDNN speaker discovery, Vocos mel caching, and GPU training (shows done, remaining, %, elapsed, and ETA).">
+    <div class="gp-top">
+      <div class="gp-left">
+        <span class="gp-dot idle" id="gp-dot"></span>
+        <strong id="gp-task">Idle — Ready</strong>
+        <span class="gp-detail" id="gp-detail">Drop podcasts into D:\MKtts\input\ or start training.</span>
+      </div>
+      <div class="gp-right">
+        <span id="gp-counts" class="gp-mono">—</span>
+        <span id="gp-eta" class="gp-mono">ETA —</span>
+        <strong id="gp-pct" class="gp-pct">0%</strong>
+      </div>
+    </div>
+    <div class="gp-track">
+      <div class="gp-fill" id="gp-fill"></div>
+    </div>
+  </div>
+
   <!-- Main Navigation Tabs -->
   <nav class="tabs">
     <button class="tab-btn active" data-tab="dataset" data-tip="Scan input podcasts, slice audio with captions, inspect waveforms/spectrograms, edit Macedonian transcripts, and approve/reject clips.">1. Dataset &amp; Curation</button>

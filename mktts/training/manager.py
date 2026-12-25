@@ -364,9 +364,11 @@ class RunManager:
         mel_cache_dir.mkdir(parents=True, exist_ok=True)
         tokenizer = MacedonianTokenizer()
 
-        def prepare_items(clips: list[dict[str, Any]]) -> list[tuple[list[int], Path, int]]:
+        def prepare_items(clips: list[dict[str, Any]], split_label: str) -> list[tuple[list[int], Path, int]]:
             items: list[tuple[list[int], Path, int]] = []
-            for idx, c in enumerate(clips):
+            total_c = max(1, len(clips))
+            t_cache = time.time()
+            for idx, c in enumerate(clips, start=1):
                 if self._stop_event.is_set() or self._pause_event.is_set():
                     break
                 wav_p = Path(c["wav_path"])
@@ -380,12 +382,30 @@ class RunManager:
                 if len(toks) >= 3:
                     spk_id = speaker_to_id.get(c.get("speaker") or "spk_0", 0)
                     items.append((toks, mel_p, spk_id))
-                if idx > 0 and idx % 50 == 0:
-                    self._log(run_id, run_dir, f"Cached Vocos mels: {idx}/{len(clips)}...")
+                if idx % 25 == 0 or idx == total_c:
+                    el = max(0.05, time.time() - t_cache)
+                    rem = max(0, total_c - idx)
+                    eta_c = rem / max(idx / el, 1e-3)
+                    self._emit(
+                        "job_progress",
+                        {
+                            "task": f"Preparing {split_label} Mels ({run['name']})",
+                            "stage": "mel_cache",
+                            "pct": round(100.0 * idx / total_c, 1),
+                            "done": idx,
+                            "total": total_c,
+                            "remaining": rem,
+                            "elapsed_sec": round(el, 1),
+                            "eta_sec": round(eta_c, 1),
+                            "detail": f"Vocos mel cache ({split_label}): {idx}/{total_c} clips ({rem} left)",
+                        },
+                    )
+                    if idx % 100 == 0:
+                        self._log(run_id, run_dir, f"Cached Vocos mels ({split_label}): {idx}/{total_c}...")
             return items
 
-        train_items = prepare_items(train_clips)
-        val_items = prepare_items(val_clips)
+        train_items = prepare_items(train_clips, "train")
+        val_items = prepare_items(val_clips, "val")
         if not train_items:
             raise RuntimeError("No valid training clips could be prepared.")
 
@@ -559,6 +579,23 @@ class RunManager:
                         {"current_epoch": epoch, "current_step": step, "elapsed_sec": elapsed, "eta_sec": eta},
                     )
                     self._emit("run_metric", {"run_id": run_id, "elapsed_sec": elapsed, "eta_sec": eta, **metric})
+                    steps_per_ep = max(1, math.ceil(math.ceil(len(train_items) / batch_size) / grad_accum))
+                    total_steps_est = max(step, max_epochs * steps_per_ep)
+                    pct_train = round(min(100.0, 100.0 * ((epoch - 1) + (b_idx + len(batch)) / max(1, len(train_items))) / max(1, max_epochs)), 1)
+                    self._emit(
+                        "job_progress",
+                        {
+                            "task": f"Training {run['name']}",
+                            "stage": "training",
+                            "pct": pct_train,
+                            "done": epoch,
+                            "total": max_epochs,
+                            "remaining": max(0, max_epochs - epoch),
+                            "elapsed_sec": elapsed,
+                            "eta_sec": eta,
+                            "detail": f"Epoch {epoch}/{max_epochs} ({max(0, max_epochs - epoch)} ep left) · Step {step}/{total_steps_est} · Loss {metric['loss_total']:.4f}",
+                        },
+                    )
 
                     if now - last_tel >= 2.0:
                         tel = sample_system_telemetry()
@@ -651,6 +688,20 @@ class RunManager:
         )
         self._log(run_id, run_dir, f"Run '{run['name']}' completed successfully.")
         self._emit("run_status", {"run_id": run_id, "status": "completed"})
+        self._emit(
+            "job_progress",
+            {
+                "task": f"Training {run['name']}",
+                "stage": "done",
+                "pct": 100.0,
+                "done": max_epochs,
+                "total": max_epochs,
+                "remaining": 0,
+                "elapsed_sec": round(elapsed_prior + (time.time() - t0), 1),
+                "eta_sec": 0.0,
+                "detail": f"Completed {max_epochs}/{max_epochs} epochs.",
+            },
+        )
 
     def _execute_real_subprocess(
         self, run: dict[str, Any], run_dir: Path, resume_ckpt: Path | None

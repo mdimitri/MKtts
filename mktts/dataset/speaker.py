@@ -205,6 +205,7 @@ def auto_discover_speakers(
     db: Database,
     max_speakers_per_episode: int = 3,
     cross_episode_merge_threshold: float | None = None,
+    progress_cb: Any = None,
 ) -> dict[str, Any]:
     """
     Production-grade, zero-manual-input 2-stage speaker discovery using SpeechBrain ECAPA-TDNN
@@ -216,15 +217,44 @@ def auto_discover_speakers(
          while keeping distinct guests unique.
       3. Labels voices with pitch-estimated gender tag: spk_01_F, spk_02_M, ...
     """
+    import time as _time
+
     episodes = db.list_episodes()
     local_clusters: list[dict[str, Any]] = []
     used_neural = False
 
+    # Pre-count total clips for exact done/remaining progress & ETA
+    ep_clips_map: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
+    total_clips_all = 0
     for ep in episodes:
+        cl = db.list_clips(episode_id=ep["id"], limit=100_000, offset=0)["items"]
+        if cl:
+            ep_clips_map.append((ep, cl))
+            total_clips_all += len(cl)
+
+    done_clips = 0
+    t_start = _time.time()
+
+    def _emit_prog(stage: str, pct: float, detail: str, done: int, total: int, eta: float | None = None) -> None:
+        if progress_cb:
+            progress_cb(
+                {
+                    "task": "Speaker Discovery (ECAPA-TDNN)",
+                    "stage": stage,
+                    "pct": round(min(100.0, max(0.0, pct)), 1),
+                    "done": done,
+                    "total": total,
+                    "remaining": max(0, total - done),
+                    "elapsed_sec": round(_time.time() - t_start, 1),
+                    "eta_sec": round(eta, 1) if eta is not None else None,
+                    "detail": detail,
+                }
+            )
+
+    _emit_prog("loading", 1.0, f"Loading ECAPA-TDNN for {total_clips_all} clips across {len(ep_clips_map)} episode(s)...", 0, total_clips_all)
+
+    for ep_idx, (ep, clips) in enumerate(ep_clips_map, start=1):
         ep_id = ep["id"]
-        clips = db.list_clips(episode_id=ep_id, limit=100_000, offset=0)["items"]
-        if not clips:
-            continue
 
         valid_ids: list[str] = []
         valid_wavs: list[str] = []
@@ -233,12 +263,27 @@ def auto_discover_speakers(
 
         for c in clips:
             emb, is_neural = _extract_speaker_embedding(Path(c["wav_path"]), clip_id=c["id"])
+            done_clips += 1
             if emb is not None:
                 used_neural = used_neural or is_neural
                 valid_ids.append(c["id"])
                 valid_wavs.append(c["wav_path"])
                 valid_durs.append(float(c["duration_sec"]))
                 embs.append(emb)
+            if done_clips % 25 == 0 or done_clips == total_clips_all:
+                elapsed = max(0.05, _time.time() - t_start)
+                rate = done_clips / elapsed
+                rem = max(0, total_clips_all - done_clips)
+                eta = rem / max(rate, 1e-3)
+                pct = 2.0 + 88.0 * (done_clips / max(1, total_clips_all))
+                _emit_prog(
+                    "embedding",
+                    pct,
+                    f"Episode {ep_idx}/{len(ep_clips_map)} · Encoded {done_clips}/{total_clips_all} clips ({rem} left)",
+                    done_clips,
+                    total_clips_all,
+                    eta,
+                )
 
         if not embs:
             continue
@@ -358,6 +403,15 @@ def auto_discover_speakers(
 
     with db.connect() as conn:
         conn.executemany("UPDATE clips SET speaker = ? WHERE id = ?", updates)
+
+    _emit_prog(
+        "done",
+        100.0,
+        f"Done! Discovered {len(summary)} global speaker(s) across {len(ep_clips_map)} episode(s).",
+        total_clips_all,
+        total_clips_all,
+        0.0,
+    )
 
     return {
         "engine": "ecapa-tdnn" if used_neural else "acoustic-fallback",

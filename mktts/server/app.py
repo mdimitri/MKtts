@@ -67,7 +67,23 @@ class WebSocketHub:
 app = FastAPI(title="MKtts Scientific Workstation", version="0.1.0")
 db = Database()
 hub = WebSocketHub()
-run_manager = RunManager(db=db, broadcast_cb=hub.broadcast_threadsafe)
+_current_progress: dict[str, Any] = {"active": False, "stage": "idle", "pct": 0.0, "detail": "Idle — Ready"}
+
+
+def _broadcast_with_progress(data: dict[str, Any]) -> None:
+    if data.get("type") in ("job_progress", "dataset_progress"):
+        stage = data.get("stage", "")
+        _current_progress.clear()
+        _current_progress.update(
+            {
+                **data,
+                "active": stage not in ("done", "error", "idle", ""),
+            }
+        )
+    hub.broadcast_threadsafe(data)
+
+
+run_manager = RunManager(db=db, broadcast_cb=_broadcast_with_progress)
 _processing_jobs: dict[str, dict[str, Any]] = {}
 
 
@@ -170,7 +186,13 @@ def api_system() -> dict[str, Any]:
         "git": get_git_state(),
         "paths": {k: str(v) for k, v in paths.items()},
         "test_sentences_mk": cfg.get("test_sentences_mk", []),
+        "progress": _current_progress,
     }
+
+
+@app.get("/api/progress")
+def api_progress() -> dict[str, Any]:
+    return _current_progress
 
 
 @app.get("/api/config")
@@ -206,12 +228,19 @@ def api_process_episode(episode_id: str) -> dict[str, Any]:
     def _worker() -> None:
         def _cb(info: dict[str, Any]) -> None:
             _processing_jobs[episode_id] = info
-            hub.broadcast_threadsafe({"type": "dataset_progress", **info})
+            _broadcast_with_progress({"type": "dataset_progress", "task": "Episode Processing", **info})
 
         try:
             res = process_episode(db, episode_id, progress_cb=_cb)
             _processing_jobs[episode_id] = {"episode_id": episode_id, "stage": "done", "pct": 100, **res}
-            hub.broadcast_threadsafe({"type": "dataset_progress", **_processing_jobs[episode_id]})
+            _broadcast_with_progress(
+                {
+                    "type": "dataset_progress",
+                    "task": "Episode Processing",
+                    "detail": f"Done: {res['approved_clips']}/{res['total_clips']} clips approved.",
+                    **_processing_jobs[episode_id],
+                }
+            )
         except Exception as exc:
             _processing_jobs[episode_id] = {
                 "episode_id": episode_id,
@@ -219,7 +248,7 @@ def api_process_episode(episode_id: str) -> dict[str, Any]:
                 "pct": 0,
                 "detail": str(exc),
             }
-            hub.broadcast_threadsafe({"type": "dataset_progress", **_processing_jobs[episode_id]})
+            _broadcast_with_progress({"type": "dataset_progress", "task": "Episode Processing", **_processing_jobs[episode_id]})
 
     threading.Thread(target=_worker, daemon=True).start()
     return {"status": "started", "episode_id": episode_id}
@@ -295,14 +324,22 @@ def api_process_all_pending() -> dict[str, Any]:
             ep_id = ep["id"]
 
             def _cb(info: dict[str, Any], idx: int = i, name: str = ep["filename"]) -> None:
-                info["detail"] = f"[{idx}/{total}] {name}: {info.get('detail', '')}"
-                _processing_jobs[ep_id] = info
-                hub.broadcast_threadsafe({"type": "dataset_progress", **info})
+                overall_pct = round(((idx - 1) + float(info.get("pct", 0)) / 100.0) / max(1, total) * 80.0, 1)
+                payload = {
+                    **info,
+                    "task": f"Batch Processing ({idx}/{total} episodes)",
+                    "pct": overall_pct,
+                    "done": idx - 1,
+                    "total": total,
+                    "remaining": total - idx + 1,
+                    "detail": f"Episode {idx}/{total} ({total - idx} left) · {name[:42]}: {info.get('detail', '')}",
+                }
+                _processing_jobs[ep_id] = payload
+                _broadcast_with_progress({"type": "dataset_progress", **payload})
 
             try:
                 res = process_episode(db, ep_id, progress_cb=_cb)
-                _processing_jobs[ep_id] = {"episode_id": ep_id, "stage": "done", "pct": 100, **res}
-                hub.broadcast_threadsafe({"type": "dataset_progress", **_processing_jobs[ep_id]})
+                _processing_jobs[ep_id] = {"episode_id": ep_id, "stage": "done", "pct": round(80.0 * i / total, 1), **res}
             except Exception as exc:
                 _processing_jobs[ep_id] = {
                     "episode_id": ep_id,
@@ -310,35 +347,34 @@ def api_process_all_pending() -> dict[str, Any]:
                     "pct": 0,
                     "detail": f"[{i}/{total}] {exc}",
                 }
-                hub.broadcast_threadsafe({"type": "dataset_progress", **_processing_jobs[ep_id]})
+                _broadcast_with_progress({"type": "dataset_progress", **_processing_jobs[ep_id]})
 
         # Automatically discover & link speakers across all episodes when batch finishes
         try:
-            hub.broadcast_threadsafe(
-                {
-                    "type": "dataset_progress",
-                    "episode_id": "_all",
-                    "stage": "speakers",
-                    "pct": 95,
-                    "detail": "Auto-discovering & linking speakers across all podcasts...",
-                }
-            )
-            disc = auto_discover_speakers(db)
+            def _spk_cb(p: dict[str, Any]) -> None:
+                p_scaled = {**p, "pct": round(80.0 + 0.2 * float(p.get("pct", 0)), 1)}
+                _broadcast_with_progress({"type": "job_progress", **p_scaled})
+
+            disc = auto_discover_speakers(db, progress_cb=_spk_cb)
             spk_str = ", ".join(
-                f"{s['speaker']} ({s['episodes_count']} ep, {s['clips']} clips)"
+                f"{s['speaker']} ({s['episodes_count']}ep, {s['clips']})"
                 for s in disc["global_speakers"]
             )
-            hub.broadcast_threadsafe(
+            _broadcast_with_progress(
                 {
                     "type": "dataset_progress",
+                    "task": "Batch Processing + Speaker Discovery",
                     "episode_id": "_all",
                     "stage": "done",
-                    "pct": 100,
-                    "detail": f"Batch complete! Found {len(disc['global_speakers'])} speaker(s): {spk_str}",
+                    "pct": 100.0,
+                    "done": total,
+                    "total": total,
+                    "remaining": 0,
+                    "detail": f"All {total} episodes processed! Found {len(disc['global_speakers'])} speaker(s): {spk_str}",
                 }
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            _broadcast_with_progress({"type": "dataset_progress", "stage": "error", "pct": 0, "detail": str(exc)})
 
     threading.Thread(target=_batch_worker, daemon=True).start()
     return {"status": "started", "queued": len(pending)}
@@ -349,11 +385,31 @@ def api_auto_discover_speakers(
     max_per_episode: int = 3,
     merge_threshold: float | None = None,
 ) -> dict[str, Any]:
-    return auto_discover_speakers(
-        db,
-        max_speakers_per_episode=max(1, min(6, max_per_episode)),
-        cross_episode_merge_threshold=merge_threshold,
-    )
+    def _worker() -> None:
+        try:
+            res = auto_discover_speakers(
+                db,
+                max_speakers_per_episode=max(1, min(6, max_per_episode)),
+                cross_episode_merge_threshold=merge_threshold,
+                progress_cb=lambda p: _broadcast_with_progress({"type": "job_progress", **p}),
+            )
+            spk_str = ", ".join(f"{s['speaker']} ({s['episodes_count']}ep)" for s in res["global_speakers"])
+            _broadcast_with_progress(
+                {
+                    "type": "dataset_progress",
+                    "task": "Speaker Discovery (ECAPA-TDNN)",
+                    "stage": "done",
+                    "pct": 100.0,
+                    "detail": f"Done ({res['engine']}): {len(res['global_speakers'])} speaker(s) — {spk_str}",
+                }
+            )
+        except Exception as exc:
+            _broadcast_with_progress(
+                {"type": "job_progress", "task": "Speaker Discovery", "stage": "error", "pct": 0.0, "detail": str(exc)}
+            )
+
+    threading.Thread(target=_worker, daemon=True).start()
+    return {"status": "started"}
 
 
 @app.post("/api/dataset/cluster-speakers")
