@@ -13,6 +13,24 @@ echo "============================================================"
 echo "  MKtts Scientific Workstation (Linux Installer & Runner)"
 echo "============================================================"
 
+# 0. Safe auto-update from GitHub (fast-forward only, never overwrites local edits)
+if [ -z "${MKTTS_UPDATED:-}" ] && command -v git >/dev/null 2>&1 && [ -d ".git" ]; then
+    echo "[0/3] Checking for updates from origin/main ..."
+    OLD_HEAD="$(git rev-parse HEAD 2>/dev/null || true)"
+    if git pull --ff-only origin main >/dev/null 2>&1; then
+        NEW_HEAD="$(git rev-parse HEAD 2>/dev/null || true)"
+        if [ -n "$OLD_HEAD" ] && [ "$OLD_HEAD" != "$NEW_HEAD" ]; then
+            echo "      Updated ${OLD_HEAD:0:7} -> ${NEW_HEAD:0:7}. Reloading run.sh ..."
+            export MKTTS_UPDATED=1
+            exec bash "$0" "$@"
+        else
+            echo "      Already up to date (${NEW_HEAD:0:7})."
+        fi
+    else
+        echo "      Skipped git pull (offline or local changes present)."
+    fi
+fi
+
 mkdir -p input processed runs
 
 # 1. Create Python 3.12 virtual environment (prefers uv for fast installs)

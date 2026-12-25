@@ -13,6 +13,29 @@ echo ============================================================
 echo   MKtts Scientific Workstation (Trainer / Validator / UI)
 echo ============================================================
 
+:: 0. Safe auto-update from GitHub (fast-forward only, never overwrites local edits)
+if not defined MKTTS_UPDATED (
+    where git >nul 2>&1
+    if !errorlevel! equ 0 if exist ".git" (
+        echo [0/3] Checking for updates from origin/main ...
+        for /f "delims=" %%H in ('git rev-parse --short HEAD 2^>nul') do set "OLD_HEAD=%%H"
+        git pull --ff-only origin main >nul 2>&1
+        if !errorlevel! equ 0 (
+            for /f "delims=" %%H in ('git rev-parse --short HEAD 2^>nul') do set "NEW_HEAD=%%H"
+            if not "!OLD_HEAD!"=="!NEW_HEAD!" (
+                echo       Updated !OLD_HEAD! -^> !NEW_HEAD!. Reloading run.bat ...
+                set "MKTTS_UPDATED=1"
+                call "%~f0" %*
+                exit /b !errorlevel!
+            ) else (
+                echo       Already up to date ^(!NEW_HEAD!^).
+            )
+        ) else (
+            echo       Skipped git pull ^(offline or local changes present^).
+        )
+    )
+)
+
 if not exist "input" mkdir "input"
 if not exist "processed" mkdir "processed"
 if not exist "runs" mkdir "runs"
