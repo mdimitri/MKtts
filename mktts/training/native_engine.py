@@ -51,8 +51,11 @@ class MacedonianTokenizer:
         return len(self.vocab)
 
     def encode(self, text: str) -> list[int]:
+        from ..dataset.mk_numbers import normalize_mk_numbers
+
+        norm = normalize_mk_numbers(text).lower().strip()
         ids = [self.BOS_ID]
-        for ch in text.lower().strip():
+        for ch in norm:
             ids.append(self.char_to_id.get(ch, self.UNK_ID))
         ids.append(self.EOS_ID)
         return ids

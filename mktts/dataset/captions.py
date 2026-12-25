@@ -5,6 +5,8 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from .mk_numbers import normalize_mk_numbers
+
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _BRACKET_NOISE_RE = re.compile(r"\[[^\]]*\]|\([^\)]*музика[^\)]*\)", re.IGNORECASE)
 _SPEAKER_CHANGE_RE = re.compile(r"^\s*(?:>>+|&gt;&gt;+|-)\s*")
@@ -29,6 +31,7 @@ def clean_caption_text(text: str) -> tuple[str, bool]:
     speaker_change = bool(_SPEAKER_CHANGE_RE.match(text))
     text = _SPEAKER_CHANGE_RE.sub("", text)
     text = _BRACKET_NOISE_RE.sub(" ", text)
+    text = normalize_mk_numbers(text)
     text = text.replace("\u200b", "").replace("\ufeff", "")
     text = _WHITESPACE_RE.sub(" ", text).strip()
     return text, speaker_change
