@@ -484,12 +484,18 @@ _VOCOS_CACHE: dict[str, Any] = {}
 
 
 def load_vocos(device: str = "cuda") -> Any:
-    """Lazy-load pretrained language-agnostic Vocos 24 kHz neural vocoder."""
+    """Lazy-load pretrained language-agnostic Vocos 24 kHz neural vocoder (anonymous download, immune to expired HF tokens)."""
     key = device
     if key not in _VOCOS_CACHE:
+        from huggingface_hub import hf_hub_download
         from vocos import Vocos
 
-        vocos = Vocos.from_pretrained("charactr/vocos-mel-24khz")
+        # Explicitly pass token=False for this public repo so expired ~/.cache/huggingface/token never triggers 401
+        cfg_path = hf_hub_download("charactr/vocos-mel-24khz", "config.yaml", token=False)
+        model_path = hf_hub_download("charactr/vocos-mel-24khz", "pytorch_model.bin", token=False)
+        vocos = Vocos.from_hparams(cfg_path)
+        state = torch.load(model_path, map_location="cpu", weights_only=True)
+        vocos.load_state_dict(state)
         vocos = vocos.to(device).eval()
         _VOCOS_CACHE[key] = vocos
     return _VOCOS_CACHE[key]
