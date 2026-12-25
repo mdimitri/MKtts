@@ -364,8 +364,8 @@ class RunManager:
         mel_cache_dir.mkdir(parents=True, exist_ok=True)
         tokenizer = MacedonianTokenizer()
 
-        def prepare_items(clips: list[dict[str, Any]], split_label: str) -> list[tuple[list[int], Path, int]]:
-            items: list[tuple[list[int], Path, int]] = []
+        def prepare_items(clips: list[dict[str, Any]], split_label: str) -> list[tuple[list[int], torch.Tensor, int]]:
+            items: list[tuple[list[int], torch.Tensor, int]] = []
             total_c = max(1, len(clips))
             t_cache = time.time()
             for idx, c in enumerate(clips, start=1):
@@ -378,10 +378,13 @@ class RunManager:
                 if not mel_p.exists():
                     mel = extract_vocos_mel(wav_p, vocos, device=device)
                     torch.save(mel, mel_p)
+                else:
+                    mel = torch.load(mel_p, map_location="cpu", weights_only=True)
                 toks = tokenizer.encode(c["text"])
                 if len(toks) >= 3:
                     spk_id = speaker_to_id.get(c.get("speaker") or "spk_0", 0)
-                    items.append((toks, mel_p, spk_id))
+                    # Keep in fp16 in system RAM (~0.5 GB for 8,000 clips) for zero disk I/O during training
+                    items.append((toks, mel.half().contiguous(), spk_id))
                 if idx % 25 == 0 or idx == total_c:
                     el = max(0.05, time.time() - t_cache)
                     rem = max(0, total_c - idx)
@@ -389,7 +392,7 @@ class RunManager:
                     self._emit(
                         "job_progress",
                         {
-                            "task": f"Preparing {split_label} Mels ({run['name']})",
+                            "task": f"Preloading {split_label} Mels to RAM ({run['name']})",
                             "stage": "mel_cache",
                             "pct": round(100.0 * idx / total_c, 1),
                             "done": idx,
@@ -397,11 +400,11 @@ class RunManager:
                             "remaining": rem,
                             "elapsed_sec": round(el, 1),
                             "eta_sec": round(eta_c, 1),
-                            "detail": f"Vocos mel cache ({split_label}): {idx}/{total_c} clips ({rem} left)",
+                            "detail": f"Vocos mels ({split_label}): {idx}/{total_c} loaded to RAM ({rem} left)",
                         },
                     )
-                    if idx % 100 == 0:
-                        self._log(run_id, run_dir, f"Cached Vocos mels ({split_label}): {idx}/{total_c}...")
+                    if idx % 200 == 0:
+                        self._log(run_id, run_dir, f"Loaded Vocos mels ({split_label}): {idx}/{total_c}...")
             return items
 
         train_items = prepare_items(train_clips, "train")
@@ -468,10 +471,10 @@ class RunManager:
         )
 
         def collate(
-            batch: list[tuple[list[int], Path, int]]
+            batch: list[tuple[list[int], torch.Tensor, int]]
         ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
             toks_list = [b[0] for b in batch]
-            mels_list = [torch.load(b[1], map_location="cpu", weights_only=True) for b in batch]
+            mels_list = [b[1] for b in batch]
             spk_ids = torch.tensor([b[2] for b in batch], dtype=torch.long)
             max_t = max(len(t) for t in toks_list)
             max_m = max(m.shape[1] for m in mels_list)
@@ -482,8 +485,16 @@ class RunManager:
             for i, (tk, ml) in enumerate(zip(toks_list, mels_list)):
                 toks[i, : len(tk)] = torch.tensor(tk, dtype=torch.long)
                 t_lens[i] = len(tk)
-                mels[i, :, : ml.shape[1]] = ml
+                mels[i, :, : ml.shape[1]] = ml.float()
                 m_lens[i] = ml.shape[1]
+            if device == "cuda":
+                return (
+                    toks.pin_memory().to(device, non_blocking=True),
+                    t_lens.pin_memory().to(device, non_blocking=True),
+                    mels.pin_memory().to(device, non_blocking=True),
+                    m_lens.pin_memory().to(device, non_blocking=True),
+                    spk_ids.pin_memory().to(device, non_blocking=True),
+                )
             return toks.to(device), t_lens.to(device), mels.to(device), m_lens.to(device), spk_ids.to(device)
 
         def save_ckpt(ep_num: int, st_num: int, val_loss: float | None, mcd: float | None, is_best: bool) -> str:

@@ -32,8 +32,8 @@ training:
   target_architecture: mkflow
   vram_gb: 8
   precision: bf16
-  batch_size: 6
-  grad_accum_steps: 4
+  batch_size: 16
+  grad_accum_steps: 2
   learning_rate: 0.0002
   max_epochs: 200
   val_check_interval_epochs: 5

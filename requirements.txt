@@ -8,3 +8,4 @@ soundfile>=0.12.1
 imageio-ffmpeg>=0.5.1
 pydantic>=2.9.0
 python-multipart>=0.0.12
+numba>=0.60.0
