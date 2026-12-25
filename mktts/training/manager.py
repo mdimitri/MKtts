@@ -315,6 +315,7 @@ class RunManager:
         self, run: dict[str, Any], run_dir: Path, resume_ckpt: Path | None
     ) -> None:
         """Real PyTorch CUDA training of MKFlowTTS + Pretrained Vocos 24 kHz on 8 GB VRAM."""
+        import copy
         import torch
 
         from .native_engine import (
@@ -494,20 +495,29 @@ class RunManager:
             if ws.exists():
                 ckpt_to_load = ws
 
+        # Create EMA shadow model (decay ramps up to 0.999) for smoother flow-matching synthesis
+        ema_model = copy.deepcopy(model).eval()
+        for p in ema_model.parameters():
+            p.requires_grad_(False)
+
         if ckpt_to_load and ckpt_to_load.exists() and ckpt_to_load.suffix == ".pt":
             payload = torch.load(str(ckpt_to_load), map_location=device, weights_only=False)
             saved_n_spk = int(payload.get("num_speakers", 1))
+            live_state = payload.get("raw_model_state") or payload["model_state"]
+            ema_state = payload["model_state"]
             if saved_n_spk == len(speaker_to_id):
-                model.load_state_dict(payload["model_state"], strict=False)
+                model.load_state_dict(live_state, strict=False)
+                ema_model.load_state_dict(ema_state, strict=False)
                 if resume_ckpt and "optimizer_state" in payload:
                     try:
                         optimizer.load_state_dict(payload["optimizer_state"])
                     except Exception:
                         pass
             else:
-                # Warm-start across different speaker count: load all non-speaker weights
-                filtered = {k: v for k, v in payload["model_state"].items() if not k.startswith("spk_emb.")}
-                model.load_state_dict(filtered, strict=False)
+                filtered_live = {k: v for k, v in live_state.items() if not k.startswith("spk_emb.")}
+                filtered_ema = {k: v for k, v in ema_state.items() if not k.startswith("spk_emb.")}
+                model.load_state_dict(filtered_live, strict=False)
+                ema_model.load_state_dict(filtered_ema, strict=False)
             if resume_ckpt:
                 start_epoch = int(payload.get("epoch", 0))
                 step = int(payload.get("step", 0))
@@ -552,7 +562,8 @@ class RunManager:
             ckpt_path = run_dir / "checkpoints" / f"{ckpt_id}.pt"
             torch.save(
                 {
-                    "model_state": model.state_dict(),
+                    "model_state": ema_model.state_dict(),
+                    "raw_model_state": model.state_dict(),
                     "optimizer_state": optimizer.state_dict(),
                     "vocab_size": tokenizer.vocab_size,
                     "n_mels": 100,
@@ -628,6 +639,14 @@ class RunManager:
                     scaler.update()
                     optimizer.zero_grad(set_to_none=True)
                     step += 1
+
+                    # Update EMA shadow weights (ramps smoothly to 0.999)
+                    ema_decay = min(0.999, (1.0 + step) / (10.0 + step))
+                    with torch.no_grad():
+                        for p_ema, p_live in zip(ema_model.parameters(), model.parameters()):
+                            p_ema.data.lerp_(p_live.data, 1.0 - ema_decay)
+                        for b_ema, b_live in zip(ema_model.buffers(), model.buffers()):
+                            b_ema.copy_(b_live)
 
                     now = time.time()
                     elapsed = round(elapsed_prior + (now - t0), 1)
@@ -705,7 +724,7 @@ class RunManager:
             # Held-out validation (respects live-updated val_check_interval_epochs!)
             cur_val_int = self._live_val_interval.get(run_id, val_interval)
             if epoch % cur_val_int == 0 or epoch == max_epochs or epoch == 1:
-                model.eval()
+                ema_model.eval()
                 val_tot, val_mel, val_mcd, n_val_b = 0.0, 0.0, 0.0, 0
                 total_val_batches = max(1, math.ceil(len(val_items) / batch_size))
                 val_total_pct = round(min(100.0, 100.0 * epoch / max(1, max_epochs)), 2)
@@ -730,7 +749,7 @@ class RunManager:
                         vbatch = val_items[vb_idx : vb_idx + batch_size]
                         toks, t_lens, mels, m_lens, spk_ids = collate(vbatch)
                         with torch.amp.autocast("cuda", enabled=use_amp, dtype=amp_dtype):
-                            vl = model.forward_loss(toks, t_lens, mels, m_lens, speaker_ids=spk_ids)
+                            vl = ema_model.forward_loss(toks, t_lens, mels, m_lens, speaker_ids=spk_ids)
                         val_tot += float(vl["loss_total"].item())
                         val_mel += float(vl["loss_mel"].item())
                         val_mcd += float(vl["mcd_db"].item())
