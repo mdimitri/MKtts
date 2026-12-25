@@ -57,7 +57,24 @@ else
     echo "[2/3] Dependencies + PyTorch + Vocos + SpeechBrain + Numba OK."
 fi
 
-# 3. Launch browser if desktop session is available (safe on headless SSH servers)
+# 3. Auto-pick next free port if $PORT is already in use (great for shared Linux servers)
+PORT="$("$PY_EXE" -c "
+import socket, sys
+host = sys.argv[1]
+port = int(sys.argv[2])
+for p in range(port, port + 50):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        try:
+            s.bind((host, p))
+            print(p)
+            sys.exit(0)
+        except OSError:
+            continue
+print(port)
+" "$HOST" "$PORT")"
+URL="http://${HOST}:${PORT}"
+
+# 4. Launch browser if desktop session is available (safe on headless SSH servers)
 echo "[3/3] Starting MKtts backend + UI at ${URL} ..."
 if [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; then
     (
