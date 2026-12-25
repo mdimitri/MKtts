@@ -98,10 +98,11 @@ class ClipUpdate(BaseModel):
 class StartRunRequest(BaseModel):
     name: str | None = None
     architecture: str = "mkflow"
+    model_size: str = "medium"
     mode: str = "auto"
     precision: str = "bf16"
-    batch_size: int = 6
-    grad_accum_steps: int = 4
+    batch_size: int = 24
+    grad_accum_steps: int = 1
     learning_rate: float = 0.0002
     max_epochs: int = 50
     val_check_interval_epochs: int = 5
@@ -126,6 +127,10 @@ class SynthesizeRequest(BaseModel):
     speaker: str | None = None
     kind: str = "custom"
     ref_clip_id: str | None = None
+    temperature: float = 0.50
+    cfg_scale: float = 1.5
+    n_steps: int = 24
+    length_scale: float = 1.0
 
 
 @app.on_event("startup")
@@ -546,6 +551,10 @@ def api_tester_synthesize(req: SynthesizeRequest) -> dict[str, Any]:
         speaker=req.speaker,
         kind=req.kind,
         ref_clip_id=req.ref_clip_id,
+        temperature=req.temperature,
+        cfg_scale=req.cfg_scale,
+        n_steps=req.n_steps,
+        length_scale=req.length_scale,
     )
 
 

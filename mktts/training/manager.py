@@ -317,7 +317,13 @@ class RunManager:
         """Real PyTorch CUDA training of MKFlowTTS + Pretrained Vocos 24 kHz on 8 GB VRAM."""
         import torch
 
-        from .native_engine import MKFlowTTS, MacedonianTokenizer, extract_vocos_mel, load_vocos
+        from .native_engine import (
+            MKFlowTTS,
+            MODEL_PRESETS,
+            MacedonianTokenizer,
+            extract_vocos_mel,
+            load_vocos,
+        )
 
         run_id = run["id"]
         cfg = run["config"]
@@ -430,11 +436,16 @@ class RunManager:
         if not train_items:
             raise RuntimeError("No valid training clips could be prepared.")
 
+        size_key = str(cfg.get("model_size", "medium")).lower()
+        preset = MODEL_PRESETS.get(size_key, MODEL_PRESETS["medium"])
         model = MKFlowTTS(
             vocab_size=tokenizer.vocab_size,
             n_mels=100,
-            d_model=256,
+            d_model=int(preset["d_model"]),
             num_speakers=len(speaker_to_id),
+            n_enc_layers=int(preset["n_enc_layers"]),
+            n_flow_blocks=int(preset["n_flow_blocks"]),
+            use_flow_attn=bool(preset["use_flow_attn"]),
         ).to(device)
 
         # Compute exact per-bin Vocos mel mean & std on training clips for zero-mean unit-std OT-CFM
@@ -545,7 +556,11 @@ class RunManager:
                     "optimizer_state": optimizer.state_dict(),
                     "vocab_size": tokenizer.vocab_size,
                     "n_mels": 100,
-                    "d_model": 256,
+                    "d_model": model.d_model,
+                    "n_enc_layers": model.n_enc_layers,
+                    "n_flow_blocks": model.n_flow_blocks,
+                    "use_flow_attn": model.use_flow_attn,
+                    "model_size": size_key,
                     "num_speakers": len(speaker_to_id),
                     "speaker_to_id": speaker_to_id,
                     "epoch": ep_num,

@@ -256,6 +256,13 @@
                     <option value="matcha">Matcha-TTS (External CLI)</option>
                   </select>
                 </label>
+                <label data-tip="Model capacity preset. Medium v2 (~23M params, d=384, 10 blocks + Flow Self-Attention) gives dramatically cleaner speech than Small v1 (~8M) and still fits 8 GB RTX 4070.">Model Size (v1 / v2)
+                  <select id="run-model-size">
+                    <option value="small">Small v1 (~8M · d=256, 6 blk)</option>
+                    <option value="medium" selected>Medium v2 (~23M · d=384, 10 blk + Attn · Recommended)</option>
+                    <option value="large">Large v2 (~38M · d=512, 12 blk + Attn)</option>
+                  </select>
+                </label>
                 <label data-tip="Auto runs real GPU training when CUDA is ready.">Execution Mode
                   <select id="run-mode">
                     <option value="auto">Auto (Real GPU if ready)</option>
@@ -270,11 +277,11 @@
                     <option value="fp32">fp32</option>
                   </select>
                 </label>
-                <label data-tip="Clips per GPU micro-step. 16-24 saturates your 8 GB RTX 4070; lower to 8 if you hit VRAM OOM.">Batch Size
-                  <input type="number" id="run-batch" value="16" min="1" max="64" />
+                <label data-tip="Clips per GPU step. 24×1 gives ~4× more optimizer steps per epoch than 48×2 while keeping RTX 4070 fast. Lower to 12-16 for Large v2.">Batch Size
+                  <input type="number" id="run-batch" value="24" min="1" max="64" />
                 </label>
-                <label data-tip="Effective batch size = Batch Size × Grad Accum with zero extra VRAM.">Grad Accum
-                  <input type="number" id="run-accum" value="2" min="1" max="32" />
+                <label data-tip="Effective batch size = Batch Size × Grad Accum. Set 1 with BS=24 for ~50k steps over 150 epochs.">Grad Accum
+                  <input type="number" id="run-accum" value="1" min="1" max="32" />
                 </label>
                 <label data-tip="Initial AdamW learning rate (cosine decayed).">Learning Rate
                   <input type="number" id="run-lr" value="0.0002" step="0.00005" />
@@ -445,6 +452,20 @@
                 <label data-tip="Custom Macedonian Cyrillic text to synthesize.">Custom Macedonian Text (Cyrillic)
                   <textarea id="tester-text" rows="2" placeholder="Внесете македонска реченица..."></textarea>
                 </label>
+                <div class="form-grid" style="background:var(--panel-2);padding:7px 9px;border-radius:7px;border:1px solid var(--border)">
+                  <label data-tip="Initial noise scale for flow matching. Lower (0.40–0.55) = cleaner, less raspy audio; higher (0.65–0.85) = more expressive/varied.">Temperature: <strong id="t-temp-v" style="color:var(--accent)">0.50</strong>
+                    <input type="range" id="tester-temp" min="0.20" max="1.00" step="0.05" value="0.50" />
+                  </label>
+                  <label data-tip="Classifier-Free Guidance scale. Higher (1.4–2.0) = sharper pronunciation & stronger speaker identity; too high (>2.5) can sound over-saturated.">CFG Scale: <strong id="t-cfg-v" style="color:var(--accent)">1.50</strong>
+                    <input type="range" id="tester-cfg" min="1.00" max="3.00" step="0.10" value="1.50" />
+                  </label>
+                  <label data-tip="Number of Midpoint RK2 ODE denoising steps. 24–32 gives cleaner spectrograms than 16 while staying faster than real time.">ODE Steps: <strong id="t-steps-v" style="color:var(--accent)">24</strong>
+                    <input type="range" id="tester-steps" min="8" max="48" step="2" value="24" />
+                  </label>
+                  <label data-tip="Speaking pace multiplier. 1.00 = normal speed, 1.10 = 10% slower/clearer, 0.90 = 10% faster.">Pace (Length Scale): <strong id="t-len-v" style="color:var(--accent)">1.00</strong>
+                    <input type="range" id="tester-len" min="0.75" max="1.35" step="0.05" value="1.00" />
+                  </label>
+                </div>
                 <div class="btn-row">
                   <button class="btn sm primary" id="btn-synthesize" data-tip="Synthesize with selected checkpoint & voice.">Synthesize Preview</button>
                   <button class="btn sm" id="btn-val-batch" data-tip="Synthesize held-out val clip and load real human reference for A/B comparison.">Run Held-Out Val A/B</button>

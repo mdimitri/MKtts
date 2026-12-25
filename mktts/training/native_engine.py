@@ -224,53 +224,92 @@ class DurationPredictor(nn.Module):
         return self.proj(h).squeeze(1) * mask
 
 
+MODEL_PRESETS: dict[str, dict[str, Any]] = {
+    "small": {"d_model": 256, "n_enc_layers": 4, "n_flow_blocks": 6, "use_flow_attn": False},
+    "medium": {"d_model": 384, "n_enc_layers": 6, "n_flow_blocks": 10, "use_flow_attn": True},
+    "large": {"d_model": 512, "n_enc_layers": 6, "n_flow_blocks": 12, "use_flow_attn": True},
+}
+
+
+class FlowAttnBlock(nn.Module):
+    """Lightweight pre-norm self-attention over mel frames for sharper long-range prosody."""
+
+    def __init__(self, channels: int, nhead: int = 6) -> None:
+        super().__init__()
+        self.norm = nn.LayerNorm(channels)
+        self.attn = nn.MultiheadAttention(channels, nhead, dropout=0.05, batch_first=True)
+
+    def forward(self, x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        # x: [B, C, T], mask: [B, 1, T]
+        xt = x.transpose(1, 2)  # [B, T, C]
+        key_pad = mask.squeeze(1) == 0
+        h = self.norm(xt)
+        out, _ = self.attn(h, h, h, key_padding_mask=key_pad, need_weights=False)
+        return (x + out.transpose(1, 2)) * mask
+
+
 class MKFlowTTS(nn.Module):
     """
     Production Pure-PyTorch Multi-Speaker Flow-Matching TTS (Matcha-TTS / OT-CFM paradigm)
     with per-bin Vocos mel normalization, sinusoidal PosEnc, padding-safe ChannelLayerNorm,
-    scaled time embeddings, CFG conditioning dropout, and 2nd-order Midpoint ODE synthesis.
+    scaled time embeddings, CFG conditioning dropout, optional Flow Self-Attention (v2),
+    and 2nd-order Midpoint ODE synthesis.
     """
 
-    def __init__(self, vocab_size: int, n_mels: int = 100, d_model: int = 256, num_speakers: int = 1) -> None:
+    def __init__(
+        self,
+        vocab_size: int,
+        n_mels: int = 100,
+        d_model: int = 256,
+        num_speakers: int = 1,
+        n_enc_layers: int = 4,
+        n_flow_blocks: int = 6,
+        use_flow_attn: bool = False,
+    ) -> None:
         super().__init__()
         self.n_mels = n_mels
         self.d_model = d_model
         self.num_speakers = max(1, num_speakers)
+        self.n_enc_layers = n_enc_layers
+        self.n_flow_blocks = n_flow_blocks
+        self.use_flow_attn = use_flow_attn
 
         # Registered mel normalization buffers (computed from training set before epoch 1)
         self.register_buffer("mel_mean", torch.full((1, n_mels, 1), -5.5))
         self.register_buffer("mel_std", torch.full((1, n_mels, 1), 2.5))
 
+        nhead = 8 if d_model >= 512 else (6 if d_model == 384 else 4)
         self.emb = nn.Embedding(vocab_size, d_model, padding_idx=0)
         self.pos_emb = SinusoidalPosEmb(d_model)
         self.spk_emb = nn.Embedding(self.num_speakers, d_model)
         self.pos_conv = nn.Conv1d(d_model, d_model, kernel_size=5, padding=2, groups=8)
         enc_layer = nn.TransformerEncoderLayer(
             d_model=d_model,
-            nhead=4,
+            nhead=nhead,
             dim_feedforward=d_model * 4,
             dropout=0.1,
             activation="gelu",
             batch_first=True,
             norm_first=True,
         )
-        self.encoder = nn.TransformerEncoder(enc_layer, num_layers=4)
+        self.encoder = nn.TransformerEncoder(enc_layer, num_layers=n_enc_layers)
         self.prior_proj = nn.Linear(d_model, n_mels)
         self.dur_pred = DurationPredictor(d_model)
 
-        # OT-CFM Velocity Estimator (padding-safe 1D Dilated ResNet conditioned on normalized prior mel)
+        # OT-CFM Velocity Estimator (padding-safe 1D Dilated ResNet + optional Flow Self-Attention)
         self.time_emb = SinusoidalTimeEmb(d_model, scale=1000.0)
         self.in_proj = nn.Conv1d(n_mels * 2, d_model, 1)
+        dilations = [1, 2, 4, 8]
         self.blocks = nn.ModuleList(
             [
-                ResBlock1D(d_model, d_model, kernel_size=5, dilation=1),
-                ResBlock1D(d_model, d_model, kernel_size=5, dilation=2),
-                ResBlock1D(d_model, d_model, kernel_size=5, dilation=4),
-                ResBlock1D(d_model, d_model, kernel_size=5, dilation=1),
-                ResBlock1D(d_model, d_model, kernel_size=5, dilation=2),
-                ResBlock1D(d_model, d_model, kernel_size=5, dilation=4),
+                ResBlock1D(d_model, d_model, kernel_size=5, dilation=dilations[i % (4 if n_flow_blocks >= 8 else 3)])
+                for i in range(n_flow_blocks)
             ]
         )
+        self.flow_attns = nn.ModuleDict()
+        if use_flow_attn:
+            for idx in (n_flow_blocks // 3, (2 * n_flow_blocks) // 3):
+                self.flow_attns[str(idx)] = FlowAttnBlock(d_model, nhead=nhead)
         self.out_proj = nn.Sequential(
             ChannelLayerNorm(d_model),
             nn.SiLU(),
@@ -318,8 +357,10 @@ class MKFlowTTS(nn.Module):
         if spk_e is not None:
             t_e = t_e + spk_e
         h = self.in_proj(torch.cat([xt, cond_mu], dim=1)) * mel_mask
-        for blk in self.blocks:
+        for idx, blk in enumerate(self.blocks):
             h = blk(h, t_e, mel_mask)
+            if str(idx) in self.flow_attns:
+                h = self.flow_attns[str(idx)](h, mel_mask)
         return self.out_proj(h) * mel_mask
 
     def forward_loss(
@@ -473,7 +514,10 @@ def synthesize_with_native_checkpoint(
     out_wav: Path,
     speaker: str | None = None,
     device: str | None = None,
-    n_steps: int = 16,
+    n_steps: int = 24,
+    temperature: float = 0.50,
+    cfg_scale: float = 1.5,
+    length_scale: float = 1.0,
 ) -> tuple[float, float]:
     """Run real neural Macedonian TTS inference (MKFlowTTS + Vocos 24 kHz) and return (duration_sec, rtf)."""
     dev = device or ("cuda" if torch.cuda.is_available() else "cpu")
@@ -486,6 +530,9 @@ def synthesize_with_native_checkpoint(
         n_mels=payload.get("n_mels", 100),
         d_model=payload.get("d_model", 256),
         num_speakers=num_speakers,
+        n_enc_layers=payload.get("n_enc_layers", 4),
+        n_flow_blocks=payload.get("n_flow_blocks", 6),
+        use_flow_attn=bool(payload.get("use_flow_attn", False)),
     ).to(dev)
     model.load_state_dict(payload["model_state"], strict=False)
     model.eval()
@@ -495,7 +542,14 @@ def synthesize_with_native_checkpoint(
     tokens = torch.tensor([tokenizer.encode(text)], device=dev, dtype=torch.long)
     t0 = time.perf_counter()
     with torch.no_grad():
-        mel = model.infer_mel(tokens, speaker_id=spk_id, n_steps=n_steps)
+        mel = model.infer_mel(
+            tokens,
+            speaker_id=spk_id,
+            n_steps=max(4, min(64, int(n_steps))),
+            temperature=float(temperature),
+            length_scale=float(length_scale),
+            cfg_scale=float(cfg_scale),
+        )
         wav = vocos.decode(mel).squeeze(0).float().cpu().numpy()
     if dev == "cuda":
         torch.cuda.synchronize()

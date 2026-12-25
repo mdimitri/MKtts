@@ -82,6 +82,10 @@ def synthesize_preview(
     kind: str = "custom",
     ref_clip_id: str | None = None,
     out_dir: Path | None = None,
+    temperature: float = 0.50,
+    cfg_scale: float = 1.5,
+    n_steps: int = 24,
+    length_scale: float = 1.0,
 ) -> dict[str, Any]:
     """Synthesize Macedonian text via Piper ONNX if available, else calibration preview."""
     paths = get_paths()
@@ -114,7 +118,14 @@ def synthesize_preview(
         from ..training.native_engine import synthesize_with_native_checkpoint
 
         dur, rtf = synthesize_with_native_checkpoint(
-            ckpt_path=ckpt_path, text=text, out_wav=out_wav, speaker=speaker
+            ckpt_path=ckpt_path,
+            text=text,
+            out_wav=out_wav,
+            speaker=speaker,
+            n_steps=n_steps,
+            temperature=temperature,
+            cfg_scale=cfg_scale,
+            length_scale=length_scale,
         )
     elif onnx_path and piper_bin:
         t0 = time.perf_counter()

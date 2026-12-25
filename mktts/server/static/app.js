@@ -890,6 +890,7 @@
       const payload = {
         name: $("run-name").value.trim() || undefined,
         architecture: $("run-arch").value,
+        model_size: $("run-model-size")?.value || "medium",
         mode: $("run-mode").value,
         precision: $("run-precision").value,
         batch_size: Number($("run-batch").value),
@@ -1054,6 +1055,28 @@
 
   $("tester-ckpt").addEventListener("change", refreshCheckpointSpeakers);
 
+  function getTesterParams() {
+    return {
+      temperature: Number($("tester-temp")?.value ?? 0.5),
+      cfg_scale: Number($("tester-cfg")?.value ?? 1.5),
+      n_steps: Number($("tester-steps")?.value ?? 24),
+      length_scale: Number($("tester-len")?.value ?? 1.0),
+    };
+  }
+
+  [
+    ["tester-temp", "t-temp-v", 2],
+    ["tester-cfg", "t-cfg-v", 2],
+    ["tester-steps", "t-steps-v", 0],
+    ["tester-len", "t-len-v", 2],
+  ].forEach(([id, lblId, dec]) => {
+    const el = $(id);
+    if (!el) return;
+    el.addEventListener("input", () => {
+      $(lblId).textContent = Number(el.value).toFixed(dec);
+    });
+  });
+
   $("btn-synthesize").addEventListener("click", async () => {
     const text = $("tester-text").value.trim();
     if (!text) return toast("Enter Macedonian text first.");
@@ -1068,6 +1091,7 @@
           checkpoint_id: ckptId || null,
           speaker,
           kind: speaker ? `custom_${speaker}` : "custom",
+          ...getTesterParams(),
         }),
       });
       await refreshPreviews();
@@ -1096,6 +1120,7 @@
         speaker,
         kind: "held_out_val",
         ref_clip_id: c.id,
+        ...getTesterParams(),
       }),
     });
     await refreshPreviews();
