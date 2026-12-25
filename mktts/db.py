@@ -30,7 +30,11 @@ class Database:
         with _DB_LOCK:
             conn = sqlite3.connect(str(self.db_path), timeout=30.0)
             conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA journal_mode=WAL;")
+            try:
+                conn.execute("PRAGMA journal_mode=WAL;")
+            except sqlite3.OperationalError:
+                # Fallback for NFS / network scratch filesystems that do not support WAL shared-memory locks
+                conn.execute("PRAGMA journal_mode=DELETE;")
             conn.execute("PRAGMA foreign_keys=ON;")
             try:
                 yield conn
