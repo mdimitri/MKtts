@@ -1039,6 +1039,7 @@
   async function refreshCheckpointSpeakers() {
     const spkSel = $("tester-speaker");
     if (!spkSel) return;
+    const prevSpk = spkSel.value;
     const [, ckptId] = ($("tester-ckpt").value || "|").split("|");
     if (!ckptId) {
       spkSel.innerHTML = `<option value="">Default Voice</option>`;
@@ -1046,8 +1047,16 @@
     }
     try {
       const res = await api(`/api/tester/checkpoint-speakers/${encodeURIComponent(ckptId)}`);
-      const spks = res.speakers || ["spk_0"];
-      spkSel.innerHTML = spks.map((s) => `<option value="${s}">${s}</option>`).join("");
+      const details = res.speaker_details || (res.speakers || ["spk_0"]).map((s) => ({ speaker: s, count: null }));
+      spkSel.innerHTML = details
+        .map((d) => {
+          const label = d.count !== null && d.count !== undefined ? `${d.speaker} (${d.count})` : d.speaker;
+          return `<option value="${d.speaker}">${label}</option>`;
+        })
+        .join("");
+      if (prevSpk && details.some((d) => d.speaker === prevSpk)) {
+        spkSel.value = prevSpk;
+      }
     } catch {
       spkSel.innerHTML = `<option value="">Default Voice</option>`;
     }

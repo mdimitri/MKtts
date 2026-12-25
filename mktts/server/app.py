@@ -562,19 +562,35 @@ def api_tester_synthesize(req: SynthesizeRequest) -> dict[str, Any]:
 def api_checkpoint_speakers(checkpoint_id: str) -> dict[str, Any]:
     ckpts = {c["id"]: c for c in db.list_checkpoints()}
     ckpt = ckpts.get(checkpoint_id)
-    if not ckpt:
-        return {"speakers": []}
-    p = Path(ckpt["path"])
-    if p.suffix == ".pt" and p.exists():
-        try:
-            import torch
+    spk_names = ["spk_0"]
+    if ckpt:
+        p = Path(ckpt["path"])
+        if p.suffix == ".pt" and p.exists():
+            try:
+                import torch
 
-            payload = torch.load(str(p), map_location="cpu", weights_only=False)
-            spk_map = payload.get("speaker_to_id") or {"spk_0": 0}
-            return {"speakers": list(spk_map.keys())}
-        except Exception:
-            pass
-    return {"speakers": ["spk_0"]}
+                payload = torch.load(str(p), map_location="cpu", weights_only=False)
+                spk_map = payload.get("speaker_to_id") or {"spk_0": 0}
+                spk_names = list(spk_map.keys())
+            except Exception:
+                pass
+
+    # Look up approved training sample counts per speaker and sort descending by sample count
+    counts_by_spk: dict[str, int] = {}
+    with db.connect() as conn:
+        rows = conn.execute(
+            "SELECT speaker, COUNT(*) AS cnt FROM clips WHERE status = 'approved' GROUP BY speaker"
+        ).fetchall()
+        for row in rows:
+            counts_by_spk[row["speaker"]] = int(row["cnt"])
+
+    items = [
+        {"speaker": s, "count": counts_by_spk.get(s, 0), "_orig_idx": i}
+        for i, s in enumerate(spk_names)
+    ]
+    items.sort(key=lambda x: (-x["count"], x["_orig_idx"]))
+    cleaned = [{"speaker": x["speaker"], "count": x["count"]} for x in items]
+    return {"speakers": [x["speaker"] for x in cleaned], "speaker_details": cleaned}
 
 
 @app.get("/api/tester/previews")
