@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd "$(dirname "$(readlink -f "$0")")"
+
+HOST="${HOST:-127.0.0.1}"
+PORT="${PORT:-8765}"
+URL="http://${HOST}:${PORT}"
+VENV_DIR="$PWD/.venv"
+PY_EXE="$VENV_DIR/bin/python"
+
+echo "============================================================"
+echo "  MKtts Scientific Workstation (Linux Installer & Runner)"
+echo "============================================================"
+
+mkdir -p input processed runs
+
+# 1. Create Python 3.12 virtual environment (prefers uv for fast installs)
+if [ ! -x "$PY_EXE" ]; then
+    echo "[1/3] Creating virtual environment in .venv ..."
+    if command -v uv >/dev/null 2>&1; then
+        uv venv "$VENV_DIR" --python 3.12
+    elif command -v python3.12 >/dev/null 2>&1; then
+        python3.12 -m venv "$VENV_DIR"
+    elif command -v python3 >/dev/null 2>&1; then
+        python3 -m venv "$VENV_DIR"
+    else
+        echo "[ERROR] Neither uv nor python3 found. Install Python 3.12+ or uv (https://astral.sh/uv)."
+        exit 1
+    fi
+fi
+
+# 2. Install core + CUDA PyTorch + Vocos + SpeechBrain (without overwriting CUDA torch)
+if ! "$PY_EXE" -c "import fastapi, uvicorn, psutil, soundfile, scipy, imageio_ffmpeg, yaml, torch, torchaudio, vocos, speechbrain, numba, requests" >/dev/null 2>&1; then
+    echo "[2/3] Installing MKtts workstation + training dependencies ..."
+    TORCH_INDEX_ARGS=()
+    if command -v nvidia-smi >/dev/null 2>&1; then
+        echo "      NVIDIA GPU detected — installing PyTorch CUDA 12.4..."
+        TORCH_INDEX_ARGS=(--index-url https://download.pytorch.org/whl/cu124)
+    else
+        echo "      No NVIDIA GPU detected — installing CPU PyTorch..."
+    fi
+
+    if command -v uv >/dev/null 2>&1; then
+        uv pip install --python "$PY_EXE" -r requirements.txt
+        uv pip install --python "$PY_EXE" torch torchaudio "${TORCH_INDEX_ARGS[@]}"
+        uv pip install --python "$PY_EXE" vocos hyperpyyaml joblib sentencepiece requests
+        uv pip install --python "$PY_EXE" --no-deps speechbrain
+    else
+        "$PY_EXE" -m pip install --upgrade pip
+        "$PY_EXE" -m pip install -r requirements.txt
+        "$PY_EXE" -m pip install torch torchaudio "${TORCH_INDEX_ARGS[@]}"
+        "$PY_EXE" -m pip install vocos hyperpyyaml joblib sentencepiece requests
+        "$PY_EXE" -m pip install --no-deps speechbrain
+    fi
+else
+    echo "[2/3] Dependencies + PyTorch + Vocos + SpeechBrain + Numba OK."
+fi
+
+# 3. Launch browser if desktop session is available (safe on headless SSH servers)
+echo "[3/3] Starting MKtts backend + UI at ${URL} ..."
+if [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; then
+    (
+        sleep 2
+        if command -v google-chrome >/dev/null 2>&1; then
+            google-chrome "$URL" >/dev/null 2>&1 &
+        elif command -v chromium >/dev/null 2>&1; then
+            chromium "$URL" >/dev/null 2>&1 &
+        elif command -v chromium-browser >/dev/null 2>&1; then
+            chromium-browser "$URL" >/dev/null 2>&1 &
+        elif command -v xdg-open >/dev/null 2>&1; then
+            xdg-open "$URL" >/dev/null 2>&1 &
+        fi
+    ) &
+else
+    echo "      Headless Linux detected — open ${URL} in your browser (or run with HOST=0.0.0.0 ./run.sh)."
+fi
+
+exec "$PY_EXE" -m uvicorn mktts.server.app:app --host "$HOST" --port "$PORT" --log-level info
