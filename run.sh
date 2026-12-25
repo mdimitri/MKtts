@@ -59,8 +59,15 @@ if [ "$NEED_SYNC" -eq 1 ] || ! "$PY_EXE" -c "import fastapi, uvicorn, psutil, so
     echo "[2/3] Installing/syncing MKtts dependencies ..."
     TORCH_INDEX_ARGS=()
     if command -v nvidia-smi >/dev/null 2>&1; then
-        echo "      NVIDIA GPU detected — ensuring PyTorch CUDA 12.4..."
-        TORCH_INDEX_ARGS=(--index-url https://download.pytorch.org/whl/cu124)
+        CC="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n1 | tr -d ' ')"
+        CC_MAJOR="${CC%%.*}"
+        if [ -n "$CC_MAJOR" ] && [ "$CC_MAJOR" -ge 10 ] 2>/dev/null; then
+            echo "      NVIDIA Blackwell+ GPU (sm_${CC}) detected — using PyTorch CUDA 12.8 (cu128)..."
+            TORCH_INDEX_ARGS=(--index-url https://download.pytorch.org/whl/cu128)
+        else
+            echo "      NVIDIA GPU (sm_${CC:-?}) detected — using PyTorch CUDA 12.4 (cu124)..."
+            TORCH_INDEX_ARGS=(--index-url https://download.pytorch.org/whl/cu124)
+        fi
     else
         echo "      No NVIDIA GPU detected — ensuring CPU PyTorch..."
     fi
@@ -84,6 +91,18 @@ if [ "$NEED_SYNC" -eq 1 ] || ! "$PY_EXE" -c "import fastapi, uvicorn, psutil, so
     printf "%s" "$REQ_HASH" > "$STAMP_FILE"
 else
     echo "[2/3] Dependencies + PyTorch + Vocos + SpeechBrain + Numba OK."
+fi
+
+# 2b. Verify CUDA kernel actually executes on this GPU (auto-heals Blackwell sm_120 -> cu128)
+if command -v nvidia-smi >/dev/null 2>&1; then
+    if ! "$PY_EXE" -c "import torch; assert torch.cuda.is_available(); (torch.ones(4, device='cuda') * 2).sum().item()" >/dev/null 2>&1; then
+        echo "      [FIX] Current PyTorch wheel lacks a CUDA kernel for this GPU — upgrading to PyTorch CUDA 12.8 (cu128)..."
+        if command -v uv >/dev/null 2>&1; then
+            uv pip install --python "$PY_EXE" --upgrade --reinstall torch torchaudio --index-url https://download.pytorch.org/whl/cu128
+        else
+            "$PY_EXE" -m pip install --upgrade --force-reinstall torch torchaudio --index-url https://download.pytorch.org/whl/cu128
+        fi
+    fi
 fi
 
 # 3. Auto-pick next free port if $PORT is already in use (great for shared Linux servers)
