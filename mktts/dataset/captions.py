@@ -22,6 +22,7 @@ class CaptionSegment:
     end_sec: float
     text: str
     speaker_change: bool = False
+    ends_at_turn: bool = False
 
 
 def clean_caption_text(text: str) -> tuple[str, bool]:
@@ -216,11 +217,20 @@ def parse_captions(path: Path) -> list[CaptionSegment]:
 
 def merge_into_utterances(
     cues: list[CaptionSegment],
-    min_sec: float = 2.0,
-    max_sec: float = 10.0,
-    max_gap_sec: float = 0.75,
+    min_sec: float = 1.4,
+    max_sec: float = 9.5,
+    target_sec: float = 5.5,
+    max_gap_sec: float = 0.70,
 ) -> list[CaptionSegment]:
-    """Merge short caption cues into TTS utterances (2-10s), always splitting on speaker turns (>>)."""
+    """
+    Smart multi-sentence utterance packer designed to maximize clean data retention while
+    strictly isolating speaker turns (>>):
+      - Never merges across a speaker_change (>>).
+      - Packs short consecutive same-speaker sentences together toward target_sec (4-9.5s)
+        so short 1-2s trailing sentences before a speaker turn are rescued instead of stranded.
+      - Marks ends_at_turn=True whenever the next utterance starts with a speaker change so
+        the audio slicer applies tight anti-overlap cutting at turn boundaries.
+    """
     if not cues:
         return []
 
@@ -230,7 +240,7 @@ def merge_into_utterances(
     cur_texts = [cues[0].text]
     cur_spk_change = cues[0].speaker_change
 
-    def flush() -> None:
+    def flush(ends_at_turn: bool = False) -> None:
         joined = _WHITESPACE_RE.sub(" ", " ".join(cur_texts)).strip()
         if joined and cur_end > cur_start:
             merged.append(
@@ -239,30 +249,43 @@ def merge_into_utterances(
                     end_sec=round(cur_end, 3),
                     text=joined,
                     speaker_change=cur_spk_change,
+                    ends_at_turn=ends_at_turn,
                 )
             )
 
-    for cue in cues[1:]:
+    for i, cue in enumerate(cues[1:], start=1):
         gap = cue.start_sec - cur_end
         projected_dur = cue.end_sec - cur_start
         cur_dur = cur_end - cur_start
         ends_sentence = cur_texts[-1].rstrip().endswith((".", "?", "!"))
 
-        should_split = (
-            cue.speaker_change
-            or projected_dur > max_sec
-            or gap > max_gap_sec
-            or (ends_sentence and cur_dur >= min_sec)
-        )
-        if should_split:
-            flush()
+        # Look ahead: if next cue is short and followed by a speaker turn or pause, keep packing if <= max_sec
+        cue_dur = cue.end_sec - cue.start_sec
+        next_is_turn = (i + 1 < len(cues)) and cues[i + 1].speaker_change
+        would_strand_short = (cue_dur < 2.2 and (next_is_turn or i + 1 == len(cues))) and projected_dur <= max_sec
+
+        if cue.speaker_change:
+            flush(ends_at_turn=True)
             cur_start = cue.start_sec
             cur_end = cue.end_sec
             cur_texts = [cue.text]
-            cur_spk_change = cue.speaker_change
+            cur_spk_change = True
+            continue
+
+        should_split = (
+            projected_dur > max_sec
+            or gap > max_gap_sec
+            or (ends_sentence and cur_dur >= target_sec and not would_strand_short)
+        )
+        if should_split:
+            flush(ends_at_turn=False)
+            cur_start = cue.start_sec
+            cur_end = cue.end_sec
+            cur_texts = [cue.text]
+            cur_spk_change = False
         else:
             cur_end = max(cur_end, cue.end_sec)
             cur_texts.append(cue.text)
 
-    flush()
+    flush(ends_at_turn=False)
     return merged

@@ -203,10 +203,10 @@ def process_episode(
     audio_cfg = cfg.get("audio", {})
     clean_cfg = cfg.get("cleaning", {})
 
-    sr = int(audio_cfg.get("sample_rate", 22050))
-    min_sec = float(audio_cfg.get("min_clip_sec", 2.0))
+    sr = int(audio_cfg.get("sample_rate", 24000))
+    min_sec = float(audio_cfg.get("min_clip_sec", 1.4))
     max_sec = float(audio_cfg.get("max_clip_sec", 10.0))
-    pad_sec = float(audio_cfg.get("pad_silence_sec", 0.15))
+    pad_sec = float(audio_cfg.get("pad_silence_sec", 0.12))
     min_cps = float(clean_cfg.get("min_chars_per_sec", 5.0))
     max_cps = float(clean_cfg.get("max_chars_per_sec", 26.0))
     val_ratio = float(clean_cfg.get("val_split_ratio", 0.05))
@@ -243,6 +243,10 @@ def process_episode(
     if mel_cache_dir.exists():
         for old_mel in mel_cache_dir.glob(f"{episode_id}_*.pt"):
             old_mel.unlink(missing_ok=True)
+    emb_cache_dir = paths["processed"] / "spk_embs_ecapa"
+    if emb_cache_dir.exists():
+        for old_emb in emb_cache_dir.glob(f"{episode_id}_*.npy"):
+            old_emb.unlink(missing_ok=True)
 
     # Peak normalize full audio gently to -1 dBFS target
     peak = float(np.max(np.abs(full_audio)) + 1e-9)
@@ -258,13 +262,22 @@ def process_episode(
     for idx, utt in enumerate(utterances):
         raw_start = max(0, int(utt.start_sec * file_sr))
         raw_end = min(full_audio.size, int(utt.end_sec * file_sr))
-        if prev_raw_end >= 0 and abs(raw_start - prev_raw_end) <= int(0.12 * file_sr):
-            # Contiguous utterance: start at the exact pause where the previous clip ended
+        if utt.speaker_change:
+            # Tight anti-overlap start at a speaker turn: do not reach backward into previous speaker
+            start_sample = _snap_to_silence_valley(full_audio, file_sr, raw_start, back_sec=0.02, forward_sec=0.10)
+        elif prev_raw_end >= 0 and abs(raw_start - prev_raw_end) <= int(0.12 * file_sr):
+            # Contiguous same-speaker utterance: chain directly to previous snapped pause
             start_sample = prev_snapped_end
         else:
-            # Start after silence/beginning: bias backward so the first syllable is never clipped
+            # Start after silence/beginning: bias backward so first syllable is never clipped
             start_sample = _snap_to_silence_valley(full_audio, file_sr, raw_start, back_sec=0.10, forward_sec=0.04)
-        end_sample = _snap_to_silence_valley(full_audio, file_sr, raw_end, back_sec=0.04, forward_sec=0.12)
+
+        if utt.ends_at_turn:
+            # Tight anti-overlap end before next speaker jumps in: never bleed forward into next speaker
+            end_sample = _snap_to_silence_valley(full_audio, file_sr, raw_end, back_sec=0.08, forward_sec=0.04)
+        else:
+            end_sample = _snap_to_silence_valley(full_audio, file_sr, raw_end, back_sec=0.04, forward_sec=0.12)
+
         prev_raw_end = raw_end
         prev_snapped_end = end_sample
         if end_sample <= start_sample:
@@ -272,14 +285,16 @@ def process_episode(
 
         segment = _trim_silence(full_audio[start_sample:end_sample], file_sr, pad_sec=pad_sec)
         dur = round(segment.size / file_sr, 3)
-        if dur <= 0.2:
+        if dur <= 0.25:
             continue
 
         rms_db, snr_db = _audio_quality_metrics(segment, file_sr)
         cps = round(len(utt.text) / max(dur, 0.1), 2)
 
         reasons: list[str] = []
-        if dur < min_sec:
+        # Reject isolated backchannel turns (<1.4s) while keeping clean >=1.4s sentences
+        effective_min = max(1.4, min(min_sec, 1.5))
+        if dur < effective_min:
             reasons.append(f"short ({dur:.1f}s)")
         if dur > max_sec + 1.5:
             reasons.append(f"long ({dur:.1f}s)")

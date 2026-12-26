@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 from typing import Any
@@ -201,11 +202,42 @@ def _cosine_silhouette(X: np.ndarray, labels: np.ndarray) -> float:
     return float(np.mean(scores))
 
 
+def _compute_split_half_similarity(wav_path: Path, ecapa: Any, device: str) -> float:
+    """
+    Detect hidden intra-clip speaker switches / heavy interruptions by comparing ECAPA-TDNN
+    embeddings of the first half vs second half of clips >= 4.0s.
+    Same speaker: ~0.45-0.85; two different speakers inside one clip: < 0.22.
+    """
+    audio, sr = sf.read(str(wav_path), dtype="float32")
+    if audio.ndim > 1:
+        audio = np.mean(audio, axis=1)
+    if audio.size < int(sr * 3.8):
+        return 1.0
+    import torch
+    import torchaudio
+
+    wav_t = torch.from_numpy(audio).unsqueeze(0)
+    if sr != 16000:
+        wav_t = torchaudio.functional.resample(wav_t, orig_freq=sr, new_freq=16000)
+    mid = wav_t.shape[1] // 2
+    if mid < 16000:  # < 1.0s per half
+        return 1.0
+    h1 = wav_t[:, :mid].to(device)
+    h2 = wav_t[:, mid : 2 * mid].to(device)
+    batch = torch.cat([h1, h2], dim=0)  # [2, mid]
+    with torch.no_grad():
+        embs = ecapa.encode_batch(batch).squeeze(1).float().cpu().numpy()  # [2, 192]
+    e1 = embs[0] / (np.linalg.norm(embs[0]) + 1e-9)
+    e2 = embs[1] / (np.linalg.norm(embs[1]) + 1e-9)
+    return float(np.dot(e1, e2))
+
+
 def auto_discover_speakers(
     db: Database,
     max_speakers_per_episode: int = 3,
     cross_episode_merge_threshold: float | None = None,
     progress_cb: Any = None,
+    filter_crosstalk: bool = True,
 ) -> dict[str, Any]:
     """
     Production-grade, zero-manual-input 2-stage speaker discovery using SpeechBrain ECAPA-TDNN
@@ -253,6 +285,21 @@ def auto_discover_speakers(
 
     _emit_prog("loading", 1.0, f"Loading ECAPA-TDNN for {total_clips_all} clips across {len(ep_clips_map)} episode(s)...", 0, total_clips_all)
 
+    # Load cached split-half similarity map so re-runs stay instant
+    cache_dir = get_paths()["processed"] / "spk_embs_ecapa"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    halves_cache_path = cache_dir / "_halves_sim.json"
+    halves_cache: dict[str, float] = {}
+    if halves_cache_path.exists():
+        try:
+            halves_cache = json.loads(halves_cache_path.read_text(encoding="utf-8"))
+        except Exception:
+            halves_cache = {}
+    halves_dirty = False
+    clip_emb_map: dict[str, np.ndarray] = {}
+    clip_status_map: dict[str, tuple[str, str]] = {}
+    ecapa_model, ecapa_dev = _load_ecapa_encoder()
+
     for ep_idx, (ep, clips) in enumerate(ep_clips_map, start=1):
         ep_id = ep["id"]
 
@@ -264,12 +311,24 @@ def auto_discover_speakers(
         for c in clips:
             emb, is_neural = _extract_speaker_embedding(Path(c["wav_path"]), clip_id=c["id"])
             done_clips += 1
+            clip_status_map[c["id"]] = (c.get("status", "approved"), c.get("reject_reason", ""))
             if emb is not None:
                 used_neural = used_neural or is_neural
                 valid_ids.append(c["id"])
                 valid_wavs.append(c["wav_path"])
                 valid_durs.append(float(c["duration_sec"]))
                 embs.append(emb)
+                clip_emb_map[c["id"]] = emb
+                # Compute split-half consistency for clips >= 4.0s to catch hidden crosstalk
+                if filter_crosstalk and ecapa_model is not None and float(c["duration_sec"]) >= 4.0:
+                    if c["id"] not in halves_cache:
+                        try:
+                            halves_cache[c["id"]] = round(
+                                _compute_split_half_similarity(Path(c["wav_path"]), ecapa_model, ecapa_dev), 3
+                            )
+                            halves_dirty = True
+                        except Exception:
+                            halves_cache[c["id"]] = 1.0
             if done_clips % 25 == 0 or done_clips == total_clips_all:
                 elapsed = max(0.05, _time.time() - t_start)
                 rate = done_clips / elapsed
@@ -279,11 +338,18 @@ def auto_discover_speakers(
                 _emit_prog(
                     "embedding",
                     pct,
-                    f"Episode {ep_idx}/{len(ep_clips_map)} · Encoded {done_clips}/{total_clips_all} clips ({rem} left)",
+                    f"Episode {ep_idx}/{len(ep_clips_map)} · Analyzed {done_clips}/{total_clips_all} clips ({rem} left)",
                     done_clips,
                     total_clips_all,
                     eta,
                 )
+
+        if halves_dirty:
+            try:
+                halves_cache_path.write_text(json.dumps(halves_cache), encoding="utf-8")
+                halves_dirty = False
+            except Exception:
+                pass
 
         if not embs:
             continue
@@ -378,8 +444,9 @@ def auto_discover_speakers(
         groups.pop(j)
 
     groups.sort(key=lambda g: sum(m["duration_sec"] for m in g["members"]), reverse=True)
-    updates: list[tuple[str, str]] = []
+    updates: list[tuple[str, str, str, str]] = []
     summary: list[dict[str, Any]] = []
+    crosstalk_rejected = 0
 
     for rank, g in enumerate(groups, start=1):
         f0s = [m["median_f0"] for m in g["members"] if m["median_f0"] is not None]
@@ -388,26 +455,54 @@ def auto_discover_speakers(
         label = f"spk_{rank:02d}_{gender_tag}"
         clip_ids = [cid for m in g["members"] for cid in m["clip_ids"]]
         dur_sec = round(sum(m["duration_sec"] for m in g["members"]), 1)
+        g_centroid = g["centroid"]
+
+        clean_count = 0
         for cid in clip_ids:
-            updates.append((label, cid))
+            cur_status, cur_reason = clip_status_map.get(cid, ("approved", ""))
+            new_status, new_reason = cur_status, cur_reason
+
+            if filter_crosstalk and used_neural:
+                half_sim = halves_cache.get(cid, 1.0)
+                emb = clip_emb_map.get(cid)
+                cent_sim = float(np.dot(emb, g_centroid)) if emb is not None else 1.0
+
+                if half_sim < 0.22:
+                    if cur_status == "approved":
+                        new_status = "rejected"
+                        new_reason = f"crosstalk_split ({half_sim:.2f})"
+                        crosstalk_rejected += 1
+                elif cent_sim < 0.30:
+                    if cur_status == "approved":
+                        new_status = "rejected"
+                        new_reason = f"crosstalk_mixed ({cent_sim:.2f})"
+                        crosstalk_rejected += 1
+                elif cur_reason.startswith("crosstalk_"):
+                    new_status = "approved"
+                    new_reason = ""
+
+            if new_status == "approved":
+                clean_count += 1
+            updates.append((label, new_status, new_reason, cid))
+
         summary.append(
             {
                 "speaker": label,
                 "gender_est": gender_tag,
                 "median_f0_hz": med_f0,
                 "episodes_count": len(g["episodes"]),
-                "clips": len(clip_ids),
+                "clips": clean_count,
                 "duration_sec": dur_sec,
             }
         )
 
     with db.connect() as conn:
-        conn.executemany("UPDATE clips SET speaker = ? WHERE id = ?", updates)
+        conn.executemany("UPDATE clips SET speaker = ?, status = ?, reject_reason = ? WHERE id = ?", updates)
 
     _emit_prog(
         "done",
         100.0,
-        f"Done! Discovered {len(summary)} global speaker(s) across {len(ep_clips_map)} episode(s).",
+        f"Done! {len(summary)} speaker(s) linked · {crosstalk_rejected} crosstalk/mixed clip(s) filtered out.",
         total_clips_all,
         total_clips_all,
         0.0,
@@ -418,6 +513,7 @@ def auto_discover_speakers(
         "episodes_scanned": len(episodes),
         "global_speakers": summary,
         "total_clips_labeled": len(updates),
+        "crosstalk_rejected": crosstalk_rejected,
     }
 
 
