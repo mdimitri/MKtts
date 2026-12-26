@@ -334,11 +334,15 @@ class MKFlowTTS(nn.Module):
         tokens: torch.Tensor,
         text_lengths: torch.Tensor,
         speaker_ids: torch.Tensor | None = None,
+        spk_emb_override: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         B, T = tokens.shape
-        if speaker_ids is None:
-            speaker_ids = torch.zeros(B, device=tokens.device, dtype=torch.long)
-        spk_e = self.spk_emb(speaker_ids.clamp(0, self.num_speakers - 1))  # [B, d_model]
+        if spk_emb_override is not None:
+            spk_e = spk_emb_override.to(device=tokens.device, dtype=self.spk_emb.weight.dtype)
+        else:
+            if speaker_ids is None:
+                speaker_ids = torch.zeros(B, device=tokens.device, dtype=torch.long)
+            spk_e = self.spk_emb(speaker_ids.clamp(0, self.num_speakers - 1))  # [B, d_model]
         text_mask = (torch.arange(T, device=tokens.device)[None, :] < text_lengths[:, None]).float()
         x = self.emb(tokens) * math.sqrt(self.d_model)
         x = self.pos_emb(x)
@@ -449,11 +453,14 @@ class MKFlowTTS(nn.Module):
         temperature: float = 0.667,
         length_scale: float = 1.0,
         cfg_scale: float = 1.5,
+        spk_emb_override: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Synthesize denormalized Vocos mel [1, n_mels, T_mel] via 2nd-order Midpoint ODE + CFG."""
         text_lengths = torch.tensor([tokens.shape[1]], device=tokens.device, dtype=torch.long)
         spk_t = torch.tensor([speaker_id], device=tokens.device, dtype=torch.long)
-        h, mu_text, text_mask, spk_e = self.encode_text(tokens, text_lengths, speaker_ids=spk_t)
+        h, mu_text, text_mask, spk_e = self.encode_text(
+            tokens, text_lengths, speaker_ids=spk_t, spk_emb_override=spk_emb_override
+        )
         log_dur = self.dur_pred(h, text_mask)
         dur = torch.clamp(torch.round((torch.exp(log_dur) - 1.0) * length_scale), min=1.0)
         mu_aligned = length_regulate(mu_text, dur).transpose(1, 2)  # [1, M, T_mel]
@@ -517,6 +524,31 @@ def extract_vocos_mel(wav_path: Path, vocos: Any, device: str = "cuda") -> torch
     return mel.squeeze(0).cpu()  # [100, T]
 
 
+def _build_synthetic_speaker_emb(
+    model: MKFlowTTS, spk_map: dict[str, int], virtual_key: str, device: str
+) -> torch.Tensor:
+    """Build norm-matched Generic Male/Female centroid or Random NPC blend in spk_emb space."""
+    suffix = "_M" if virtual_key.endswith("_M__") else "_F"
+    ids = [idx for name, idx in spk_map.items() if name.endswith(suffix)]
+    if not ids:
+        ids = list(spk_map.values()) or [0]
+    idx_t = torch.tensor(ids, device=device, dtype=torch.long).clamp(0, model.num_speakers - 1)
+    embs = model.spk_emb(idx_t)  # [K, d_model]
+    target_norm = embs.norm(dim=-1).mean().clamp(min=1e-4)
+
+    if virtual_key.startswith("__RANDOM_"):
+        k_pick = min(len(ids), 4)
+        perm = torch.randperm(len(ids), device=device)[:k_pick]
+        chosen = embs[perm]
+        w = torch.distributions.Exponential(1.0).sample((k_pick,)).to(device)
+        w = w / (w.sum() + 1e-8)
+        blended = (chosen * w[:, None]).sum(dim=0, keepdim=True)
+    else:
+        blended = embs.mean(dim=0, keepdim=True)
+
+    return blended / (blended.norm(dim=-1, keepdim=True) + 1e-8) * target_norm
+
+
 def synthesize_with_native_checkpoint(
     ckpt_path: Path,
     text: str,
@@ -547,7 +579,13 @@ def synthesize_with_native_checkpoint(
     model.eval()
     vocos = load_vocos(dev)
 
-    spk_id = spk_map.get(speaker, 0) if speaker else 0
+    spk_override = None
+    if speaker in ("__GENERIC_M__", "__GENERIC_F__", "__RANDOM_M__", "__RANDOM_F__"):
+        spk_override = _build_synthetic_speaker_emb(model, spk_map, speaker, dev)
+        spk_id = 0
+    else:
+        spk_id = spk_map.get(speaker, 0) if speaker else 0
+
     tokens = torch.tensor([tokenizer.encode(text)], device=dev, dtype=torch.long)
     t0 = time.perf_counter()
     with torch.no_grad():
@@ -558,6 +596,7 @@ def synthesize_with_native_checkpoint(
             temperature=float(temperature),
             length_scale=float(length_scale),
             cfg_scale=float(cfg_scale),
+            spk_emb_override=spk_override,
         )
         wav = vocos.decode(mel).squeeze(0).float().cpu().numpy()
     if dev == "cuda":

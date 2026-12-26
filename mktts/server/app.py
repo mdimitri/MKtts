@@ -591,7 +591,20 @@ def api_checkpoint_speakers(checkpoint_id: str) -> dict[str, Any]:
         for i, s in enumerate(spk_names)
     ]
     items.sort(key=lambda x: (-x["count"], x["_orig_idx"]))
-    cleaned = [{"speaker": x["speaker"], "count": x["count"]} for x in items]
+    cleaned: list[dict[str, Any]] = []
+
+    # Prepend synthetic Generic Male/Female centroids & Random NPC voice blends (zero retraining!)
+    m_cnt = sum(1 for s in spk_names if s.endswith("_M"))
+    f_cnt = sum(1 for s in spk_names if s.endswith("_F"))
+    if m_cnt >= 2:
+        cleaned.append({"speaker": "__GENERIC_M__", "label": f"★ Generic Male (avg of {m_cnt} voices)"})
+        cleaned.append({"speaker": "__RANDOM_M__", "label": f"🎲 Random Male NPC (blend of {m_cnt})"})
+    if f_cnt >= 2:
+        cleaned.append({"speaker": "__GENERIC_F__", "label": f"★ Generic Female (avg of {f_cnt} voices)"})
+        cleaned.append({"speaker": "__RANDOM_F__", "label": f"🎲 Random Female NPC (blend of {f_cnt})"})
+
+    for x in items:
+        cleaned.append({"speaker": x["speaker"], "count": x["count"]})
     return {"speakers": [x["speaker"] for x in cleaned], "speaker_details": cleaned}
 
 

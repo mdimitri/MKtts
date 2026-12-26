@@ -1054,12 +1054,24 @@
     try {
       const res = await api(`/api/tester/checkpoint-speakers/${encodeURIComponent(ckptId)}`);
       const details = res.speaker_details || (res.speakers || ["spk_0"]).map((s) => ({ speaker: s, count: null }));
-      spkSel.innerHTML = details
-        .map((d) => {
-          const label = d.count !== null && d.count !== undefined ? `${d.speaker} (${d.count})` : d.speaker;
-          return `<option value="${d.speaker}">${label}</option>`;
-        })
-        .join("");
+      const synthetic = details.filter((d) => d.speaker.startsWith("__"));
+      const trained = details.filter((d) => !d.speaker.startsWith("__"));
+      const optHtml = (d) => {
+        const label = d.label
+          ? d.label
+          : d.count !== null && d.count !== undefined
+          ? `${d.speaker} (${d.count})`
+          : d.speaker;
+        return `<option value="${d.speaker}">${label}</option>`;
+      };
+      let html = "";
+      if (synthetic.length) {
+        html += `<optgroup label="Synthetic Generic &amp; NPC Voices">${synthetic.map(optHtml).join("")}</optgroup>`;
+      }
+      if (trained.length) {
+        html += `<optgroup label="Trained Dataset Voices (by samples)">${trained.map(optHtml).join("")}</optgroup>`;
+      }
+      spkSel.innerHTML = html || `<option value="">Default Voice</option>`;
       if (prevSpk && details.some((d) => d.speaker === prevSpk)) {
         spkSel.value = prevSpk;
       }
