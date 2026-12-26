@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import random
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -304,6 +305,9 @@ def process_episode(
             reasons.append(f"high_cps ({cps})")
         if rms_db < -42.0:
             reasons.append(f"quiet ({rms_db}dB)")
+        # Reject clips containing English/Latin words (e.g. OpenAI, LLM) that map to <unk> in Cyrillic tokenizer
+        if len(re.findall(r"[A-Za-z]", utt.text)) >= 2:
+            reasons.append("non_cyrillic")
 
         status = "rejected" if reasons else "approved"
         split = "val" if (status == "approved" and rng.random() < val_ratio) else "train"
