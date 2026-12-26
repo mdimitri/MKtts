@@ -316,10 +316,12 @@ def api_dataset_export() -> dict[str, Any]:
 
 
 @app.post("/api/dataset/process-all")
-def api_process_all_pending() -> dict[str, Any]:
+def api_process_all_pending(force: bool = False) -> dict[str, Any]:
+    # Always scan input/ first so newly dropped podcasts are discovered automatically
+    scan_input_directory(db, include_legacy_dataset=True)
     pending = [
         e for e in db.list_episodes()
-        if e.get("caption_path") and e.get("status") != "processed"
+        if e.get("caption_path") and (force or e.get("status") != "processed")
     ]
     if not pending:
         return {"status": "nothing_pending", "queued": 0}

@@ -412,8 +412,14 @@
   });
   $("btn-process-all").addEventListener("click", async () => {
     const res = await api("/api/dataset/process-all", { method: "POST" });
-    if (res.queued === 0) toast("All episodes with captions are already processed.");
+    if (res.queued === 0) toast("All episodes with captions are already processed. Use 'Re-Process All' to re-slice with the new cutter.");
     else toast(`Queued ${res.queued} pending episode(s) for processing...`);
+  });
+  $("btn-reprocess-all").addEventListener("click", async () => {
+    if (!confirm("Re-slice ALL episodes in input/ with the upgraded cutter & crosstalk filter, then re-run ECAPA-TDNN speaker discovery?")) return;
+    const res = await api("/api/dataset/process-all?force=true", { method: "POST" });
+    if (res.queued === 0) toast("No episodes with captions found in input/.");
+    else toast(`Re-processing all ${res.queued} episode(s)... Watch the top progress dock!`);
   });
   $("btn-auto-spk").addEventListener("click", async () => {
     renderGlobalProgress({

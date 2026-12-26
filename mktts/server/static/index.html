@@ -122,7 +122,8 @@
                 <h2 data-tip="Podcast audio files (.m4a, .mp3, .wav) paired with YouTube captions (.mk.json3 or .mk.srt) found in D:\MKtts\input\.">Input Podcasts (<code>D:\MKtts\input\</code>)</h2>
                 <div class="btn-row">
                   <button class="btn sm" id="btn-scan-input" data-tip="Re-scans D:\MKtts\input\ for newly added podcast audio and caption files.">Scan Input</button>
-                  <button class="btn sm primary" id="btn-process-all" data-tip="Processes every pending podcast sequentially and automatically runs ECAPA-TDNN speaker discovery when finished.">Process All Pending</button>
+                  <button class="btn sm primary" id="btn-process-all" data-tip="Auto-scans input/, processes every pending podcast sequentially, and automatically runs ECAPA-TDNN speaker discovery + crosstalk filtering.">Process All Pending</button>
+                  <button class="btn sm warn" id="btn-reprocess-all" data-tip="Re-slices ALL episodes from scratch using the latest cutting & crosstalk algorithm, then re-runs ECAPA-TDNN speaker discovery.">Re-Process All</button>
                   <button class="btn sm" id="btn-export-lj" data-tip="Exports approved clips into standard LJSpeech format (processed/ljspeech/).">Export LJSpeech</button>
                 </div>
               </div>
