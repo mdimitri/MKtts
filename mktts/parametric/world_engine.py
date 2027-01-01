@@ -156,13 +156,15 @@ class MKParametricSPSS(nn.Module):
 
         h, prior, text_mask = self.encode_text(tokens, ling, text_lengths)
 
-        # Align on continuous MGC+F0 channels via Numba parallel MAS
+        # Align on the 24 core spectral/formant MGC bins (0..23) via Numba parallel MAS
+        # (ignoring noisy high-frequency MGC bins & BAP gives sharper character boundaries)
+        align_dims = 24
         with torch.no_grad():
-            mu_np = np.ascontiguousarray(prior[:, :, :-1].detach().float().cpu().numpy())
-            y_np = np.ascontiguousarray(feats_norm[:, :-1, :].detach().float().transpose(1, 2).cpu().numpy())
+            mu_np = np.ascontiguousarray(prior[:, :, :align_dims].detach().float().cpu().numpy())
+            y_np = np.ascontiguousarray(feats_norm[:, :align_dims, :].detach().float().transpose(1, 2).cpu().numpy())
             tl_np = text_lengths.detach().cpu().numpy().astype(np.int64)
             fl_np = feat_lengths.detach().cpu().numpy().astype(np.int64)
-            attn = _mas_batch_jit(mu_np, y_np, tl_np, fl_np, self.param_dim - 1)
+            attn = _mas_batch_jit(mu_np, y_np, tl_np, fl_np, align_dims)
             attn_t = torch.from_numpy(attn).to(feats_raw.device, non_blocking=True)
             gt_dur = attn_t.sum(dim=-1)
 

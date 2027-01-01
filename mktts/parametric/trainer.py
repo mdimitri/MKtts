@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+from concurrent.futures import ProcessPoolExecutor, as_completed
 import json
 import math
+import os
 import random
 import threading
 import time
@@ -22,6 +24,22 @@ from .world_engine import (
     extract_world_features,
     synthesize_world_spss,
 )
+
+
+def _extract_and_cache_world_worker(args: tuple[str, str, str, float]) -> tuple[str, bool]:
+    """Top-level worker for multi-core ProcessPoolExecutor WORLD extraction."""
+    clip_id, wav_path_s, cache_path_s, f0_target = args
+    cache_p = Path(cache_path_s)
+    if cache_p.exists():
+        return clip_id, True
+    try:
+        feats = extract_world_features(Path(wav_path_s), target_f0_hz=f0_target)
+        if feats is not None and feats.shape[0] == PARAM_DIM:
+            np.save(str(cache_p), feats.astype(np.float16))
+            return clip_id, True
+    except Exception:
+        pass
+    return clip_id, False
 
 
 class ParametricManager:
@@ -167,7 +185,7 @@ class ParametricManager:
                 f"{len(clips)} pooled {gender} clips | target F0={f0_target:.0f} Hz | device={device.upper()}"
             )
 
-            # 1. Extract & cache WORLD parametric features (MGC 48 + BAP 3 + log_f0 + vuv = 53)
+            # 1. Extract & cache WORLD parametric features in parallel across CPU cores!
             cache_dir = get_paths()["processed"] / f"world_feats_{gender}"
             cache_dir.mkdir(parents=True, exist_ok=True)
             tokenizer = MacedonianTokenizer()
@@ -175,44 +193,62 @@ class ParametricManager:
 
             t_ext = time.time()
             total_c = len(clips)
-            for idx, c in enumerate(clips, start=1):
+            n_workers = min(12, max(2, (os.cpu_count() or 4) - 2))
+            work_args = [
+                (c["id"], str(c["wav_path"]), str(cache_dir / f"{c['id']}.npy"), f0_target)
+                for c in clips
+            ]
+            to_compute = [a for a in work_args if not Path(a[2]).exists()]
+            already_cached = total_c - len(to_compute)
+            self._log(
+                f"WORLD features: {already_cached} already cached, extracting {len(to_compute)} across {n_workers} CPU cores..."
+            )
+
+            done_ext = already_cached
+            if to_compute:
+                with ProcessPoolExecutor(max_workers=n_workers) as pool:
+                    futures = [pool.submit(_extract_and_cache_world_worker, a) for a in to_compute]
+                    for fut in as_completed(futures):
+                        if self._stop_event.is_set():
+                            pool.shutdown(wait=False, cancel_futures=True)
+                            break
+                        fut.result()
+                        done_ext += 1
+                        if done_ext % 25 == 0 or done_ext == total_c:
+                            el = max(0.05, time.time() - t_ext)
+                            done_new = max(1, done_ext - already_cached)
+                            rem = max(0, total_c - done_ext)
+                            eta = rem / max(done_new / el, 1e-3)
+                            self._emit(
+                                {
+                                    "type": "job_progress",
+                                    "task": f"WORLD Extraction ({n_workers} CPU cores · {voice_name})",
+                                    "stage": "world_extract",
+                                    "pct": round(100.0 * done_ext / total_c, 1),
+                                    "epoch_pct": round(100.0 * done_ext / total_c, 1),
+                                    "done": done_ext,
+                                    "total": total_c,
+                                    "remaining": rem,
+                                    "elapsed_sec": round(el, 1),
+                                    "eta_sec": round(eta, 1),
+                                    "detail": f"WORLD MGC+F0+BAP ({n_workers} cores): {done_ext}/{total_c} clips ({rem} left)",
+                                }
+                            )
+
+            for c in clips:
                 if self._stop_event.is_set():
                     break
                 f_path = cache_dir / f"{c['id']}.npy"
-                feats = None
-                if f_path.exists():
-                    try:
-                        feats = np.load(str(f_path))
-                    except Exception:
-                        feats = None
-                if feats is None:
-                    feats = extract_world_features(Path(c["wav_path"]), target_f0_hz=f0_target)
-                    if feats is not None:
-                        np.save(str(f_path), feats.astype(np.float16))
-                if feats is not None and feats.shape[0] == PARAM_DIM:
+                if not f_path.exists():
+                    continue
+                try:
+                    feats = np.load(str(f_path))
+                except Exception:
+                    continue
+                if feats.shape[0] == PARAM_DIM:
                     toks, ling = extract_mk_linguistic_features(c["text"], tokenizer)
                     if len(toks) >= 3 and feats.shape[1] >= len(toks):
                         items.append((toks, ling, torch.from_numpy(feats.astype(np.float16)).contiguous()))
-
-                if idx % 20 == 0 or idx == total_c:
-                    el = max(0.05, time.time() - t_ext)
-                    rem = max(0, total_c - idx)
-                    eta = rem / max(idx / el, 1e-3)
-                    self._emit(
-                        {
-                            "type": "job_progress",
-                            "task": f"WORLD Feature Extraction ({voice_name})",
-                            "stage": "world_extract",
-                            "pct": round(100.0 * idx / total_c, 1),
-                            "epoch_pct": round(100.0 * idx / total_c, 1),
-                            "done": idx,
-                            "total": total_c,
-                            "remaining": rem,
-                            "elapsed_sec": round(el, 1),
-                            "eta_sec": round(eta, 1),
-                            "detail": f"WORLD MGC+F0+BAP ({gender}): {idx}/{total_c} clips ({rem} left)",
-                        }
-                    )
 
             if len(items) < 8:
                 raise RuntimeError("Too few valid WORLD feature clips extracted.")
@@ -262,6 +298,14 @@ class ParametricManager:
                     t_lens[i] = len(tk)
                     feats[i, :, : ft.shape[1]] = ft.float()
                     f_lens[i] = ft.shape[1]
+                if device == "cuda":
+                    return (
+                        toks.pin_memory().to(device, non_blocking=True),
+                        ling.pin_memory().to(device, non_blocking=True),
+                        t_lens.pin_memory().to(device, non_blocking=True),
+                        feats.pin_memory().to(device, non_blocking=True),
+                        f_lens.pin_memory().to(device, non_blocking=True),
+                    )
                 return toks.to(device), ling.to(device), t_lens.to(device), feats.to(device), f_lens.to(device)
 
             def save_compact(ep_num: int, val_loss: float) -> float:
@@ -311,7 +355,8 @@ class ParametricManager:
                         break
                     toks, ling, t_lens, feats, f_lens = collate(batch)
                     optimizer.zero_grad(set_to_none=True)
-                    losses = model.forward_loss(toks, ling, t_lens, feats, f_lens)
+                    with torch.amp.autocast("cuda", enabled=(device == "cuda"), dtype=torch.bfloat16):
+                        losses = model.forward_loss(toks, ling, t_lens, feats, f_lens)
                     losses["loss_total"].backward()
                     torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                     optimizer.step()
