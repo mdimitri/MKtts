@@ -308,7 +308,9 @@ class ParametricManager:
                     )
                 return toks.to(device), ling.to(device), t_lens.to(device), feats.to(device), f_lens.to(device)
 
-            def save_compact(ep_num: int, val_loss: float) -> float:
+            def save_compact(ep_num: int, val_loss: float, tag_suffix: str = "") -> float:
+                target_name = f"{voice_name}_{tag_suffix}" if tag_suffix else voice_name
+                target_path = self.voices_dir() / f"{target_name}.spss.pt"
                 compact_state = {k: v.detach().cpu().half() for k, v in model.state_dict().items()}
                 torch.save(
                     {
@@ -320,9 +322,9 @@ class ParametricManager:
                         "epoch": ep_num,
                         "val_loss": val_loss,
                     },
-                    voice_path,
+                    target_path,
                 )
-                size_mb = round(voice_path.stat().st_size / (1024**2), 2)
+                size_mb = round(target_path.stat().st_size / (1024**2), 2)
                 meta = {
                     "gender": gender,
                     "target_f0_hz": f0_target,
@@ -331,15 +333,18 @@ class ParametricManager:
                     "val_loss": round(val_loss, 4),
                     "size_mb": size_mb,
                 }
-                voice_path.with_suffix(".json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+                target_path.with_suffix(".json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
                 return size_mb
 
             t0 = time.time()
             best_val = float("inf")
+            last_val = 0.0
+            last_epoch = 0
 
             for epoch in range(1, max_epochs + 1):
                 if self._stop_event.is_set():
                     break
+                last_epoch = epoch
                 model.train()
                 bucketed = sorted(train_items, key=lambda x: x[2].shape[1] + rng.randint(-30, 30))
                 batches = [bucketed[i : i + batch_size] for i in range(0, len(bucketed), batch_size)]
@@ -398,6 +403,7 @@ class ParametricManager:
                         vl = model.forward_loss(toks, ling, t_lens, feats, f_lens)
                         v_tot += float(vl["loss_total"].item())
                 val_avg = round(v_tot / max(1, len(v_batches)), 4)
+                last_val = val_avg
 
                 self._history.append({"epoch": epoch, "train_loss": train_avg, "val_loss": val_avg})
                 self._status = {"active": True, "gender": gender, "epoch": epoch, "max_epochs": max_epochs, "val_loss": val_avg}
@@ -405,16 +411,16 @@ class ParametricManager:
                 tag = ""
                 if val_avg < best_val:
                     best_val = val_avg
-                    sz = save_compact(epoch, val_avg)
+                    sz = save_compact(epoch, val_avg, tag_suffix="best")
                     tag = f" [NEW BEST · saved {sz} MB]"
+                if epoch % 10 == 0 or epoch == max_epochs:
+                    save_compact(epoch, val_avg, tag_suffix=f"ep{epoch:03d}")
                 if epoch % 5 == 0 or epoch == 1 or tag:
                     self._log(f"Ep {epoch}/{max_epochs}: train={train_avg:.4f} | val={val_avg:.4f}{tag}")
                 self._emit({"type": "spss_update", "epoch": epoch, "train_loss": train_avg, "val_loss": val_avg})
 
-            if not voice_path.exists():
-                save_compact(epoch, best_val if best_val < 1e9 else 0.0)
-            sz_final = round(voice_path.stat().st_size / (1024**2), 2)
-            self._log(f"Finished '{voice_name}'! Compact voice size: {sz_final} MB (0 MB GPU VRAM at CPU inference).")
+            sz_final = save_compact(last_epoch, last_val, tag_suffix="final")
+            self._log(f"Finished '{voice_name}'! Saved _best, _epNNN snapshots, and _final ({sz_final} MB each).")
             self._emit(
                 {
                     "type": "job_progress",
