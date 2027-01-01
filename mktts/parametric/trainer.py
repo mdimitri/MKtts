@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import math
 import os
@@ -206,7 +206,7 @@ class ParametricManager:
 
             done_ext = already_cached
             if to_compute:
-                with ProcessPoolExecutor(max_workers=n_workers) as pool:
+                with ThreadPoolExecutor(max_workers=n_workers) as pool:
                     futures = [pool.submit(_extract_and_cache_world_worker, a) for a in to_compute]
                     for fut in as_completed(futures):
                         if self._stop_event.is_set():
