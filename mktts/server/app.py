@@ -26,6 +26,7 @@ from ..dataset.speaker import (
 )
 from ..db import Database
 from ..inference.synthesizer import synthesize_preview
+from ..parametric.trainer import ParametricManager
 from ..telemetry import sample_system_telemetry
 from ..training.base import get_git_state
 from ..training.manager import RunManager
@@ -84,6 +85,7 @@ def _broadcast_with_progress(data: dict[str, Any]) -> None:
 
 
 run_manager = RunManager(db=db, broadcast_cb=_broadcast_with_progress)
+parametric_manager = ParametricManager(db=db, broadcast_cb=_broadcast_with_progress)
 _processing_jobs: dict[str, dict[str, Any]] = {}
 
 
@@ -629,3 +631,70 @@ def api_preview_visuals(preview_id: str) -> dict[str, Any]:
     if not p or not Path(p["wav_path"]).exists():
         raise HTTPException(status_code=404, detail="Preview audio not found")
     return compute_audio_visuals(Path(p["wav_path"]))
+
+
+# ---- RHVoice/FEEIT-Style Parametric SPSS Lab (WORLD Vocoder) ----
+class ParametricTrainRequest(BaseModel):
+    gender: str = "male"
+    max_epochs: int = 40
+    batch_size: int = 24
+    learning_rate: float = 0.001
+    target_f0_hz: float | None = None
+    max_clips: int = 4000
+
+
+class ParametricSynthRequest(BaseModel):
+    voice_id: str
+    text: str
+    pitch_shift: float = 1.0
+    speed: float = 1.0
+    breathiness: float = 1.0
+
+
+@app.get("/api/parametric/summary")
+def api_parametric_summary() -> dict[str, Any]:
+    return parametric_manager.get_summary()
+
+
+@app.post("/api/parametric/train")
+def api_parametric_train(req: ParametricTrainRequest) -> dict[str, Any]:
+    try:
+        return parametric_manager.start_training(
+            gender=req.gender,
+            max_epochs=req.max_epochs,
+            batch_size=req.batch_size,
+            learning_rate=req.learning_rate,
+            target_f0_hz=req.target_f0_hz,
+            max_clips=req.max_clips,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/parametric/stop")
+def api_parametric_stop() -> dict[str, Any]:
+    return parametric_manager.stop_training()
+
+
+@app.post("/api/parametric/synthesize")
+def api_parametric_synthesize(req: ParametricSynthRequest) -> dict[str, Any]:
+    if not req.text.strip():
+        raise HTTPException(status_code=400, detail="Text cannot be empty")
+    try:
+        return parametric_manager.synthesize(
+            voice_id=req.voice_id,
+            text=req.text.strip(),
+            pitch_shift=req.pitch_shift,
+            speed=req.speed,
+            breathiness=req.breathiness,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/parametric/audio/{preview_id}")
+def api_parametric_audio(preview_id: str) -> FileResponse:
+    p = parametric_manager.voices_dir() / "previews" / f"{preview_id}.wav"
+    if not p.exists():
+        raise HTTPException(status_code=404, detail="Audio not found")
+    return FileResponse(str(p), media_type="audio/wav")

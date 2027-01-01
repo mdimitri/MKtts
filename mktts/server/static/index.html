@@ -96,6 +96,11 @@
           <button class="nav-btn" data-tab="tester" data-tip="Synthesize custom Macedonian sentences in Male or Female voices from any checkpoint and A/B compare against held-out human recordings.">MK Voice Lab</button>
           <button class="nav-btn" data-tab="compare" data-tip="Overlay held-out validation loss curves across multiple experiments and compare hyperparameters & Git commits.">Compare Runs</button>
         </div>
+
+        <div class="nav-group">
+          <div class="nav-group-label">PARAMETRIC (CPU)</div>
+          <button class="nav-btn" data-tab="parametric" data-tip="RHVoice / FEEIT Suze-style Statistical Parametric Lab (WORLD vocoder + Macedonian antepenultimate stress). Trains ultra-tiny ~2.5 MB Generic Male & Generic Female voices that run 100% on CPU (0 MB GPU VRAM) for games.">RHVoice / WORLD Lab</button>
+        </div>
       </aside>
 
       <main class="workspace-main">
@@ -542,6 +547,89 @@
                 <h2 data-tip="Overlaid held-out validation loss vs epoch.">Multi-Run Validation Loss Comparison</h2>
               </div>
               <div class="chart-box-flex"><canvas id="chart-compare"></canvas></div>
+            </div>
+          </div>
+        </section>
+        <!-- ==================== VIEW 8: RHVOICE / WORLD PARAMETRIC LAB ==================== -->
+        <section id="tab-parametric" class="tab-panel">
+          <div class="grid-4 compact-stats">
+            <div class="stat-card" data-tip="All approved clips across all Male (_M) speakers pooled together with pitch centering (130 Hz) to train Generic Male.">
+              <span class="stat-k">Pooled Male (_M)</span><strong id="spss-m-hrs">0.00 h</strong><small id="spss-m-cnt">0 clips</small>
+            </div>
+            <div class="stat-card" data-tip="All approved clips across all Female (_F) speakers pooled together with pitch centering (210 Hz) to train Generic Female.">
+              <span class="stat-k">Pooled Female (_F)</span><strong id="spss-f-hrs">0.00 h</strong><small id="spss-f-cnt">0 clips</small>
+            </div>
+            <div class="stat-card" data-tip="Compact fp16 parametric voice files (~2.5 MB each, similar to RHVoice Suze) ready for 0 MB VRAM CPU game integration.">
+              <span class="stat-k">Trained Voices</span><strong id="spss-voice-cnt">0</strong><small>~2.5 MB each · 0 MB VRAM</small>
+            </div>
+            <div class="stat-card" data-tip="Uses FEEIT Macedonian antepenultimate stress rules + WORLD vocoder (48 MGC + 3 BAP + F0 + VUV).">
+              <span class="stat-k">Engine</span><strong>WORLD SPSS</strong><small>100% CPU Game-Ready</small>
+            </div>
+          </div>
+
+          <div class="grid-2 fill-row">
+            <div class="card flex-card">
+              <div class="card-head">
+                <h2 data-tip="Train ultra-compact Generic Male or Generic Female Macedonian parametric voices pooled across all speakers of that gender.">Train Generic Male / Female (WORLD SPSS)</h2>
+                <button class="btn sm danger" id="btn-spss-stop" data-tip="Stop active parametric training and keep best saved voice.">Stop</button>
+              </div>
+              <div class="form-grid" style="margin-bottom:8px;flex-shrink:0">
+                <label data-tip="Training epochs (40–80 is usually plenty for 1.2M parametric SPSS).">Epochs
+                  <input type="number" id="spss-epochs" value="50" min="5" max="300" />
+                </label>
+                <label data-tip="Clips per batch.">Batch Size
+                  <input type="number" id="spss-batch" value="24" min="4" max="64" />
+                </label>
+                <label data-tip="Max pooled clips per gender (4000 clips ≈ 6 hours, plenty for a clean generic voice).">Max Clips
+                  <input type="number" id="spss-maxclips" value="4000" min="50" max="30000" />
+                </label>
+                <label data-tip="Optional target pitch override in Hz (leave blank for 130 Hz Male / 210 Hz Female).">Target F0 Hz (auto)
+                  <input type="number" id="spss-f0" placeholder="130 M / 210 F" />
+                </label>
+                <div class="span-2 btn-row">
+                  <button class="btn sm primary" id="btn-spss-train-m" data-tip="Pools all approved Male (_M) clips, normalizes pitch to ~130 Hz, and trains generic_male_mk.spss.pt (~2.5 MB).">Train Generic Male (All _M)</button>
+                  <button class="btn sm success" id="btn-spss-train-f" data-tip="Pools all approved Female (_F) clips, normalizes pitch to ~210 Hz, and trains generic_female_mk.spss.pt (~2.5 MB).">Train Generic Female (All _F)</button>
+                </div>
+              </div>
+              <div class="chart-box-flex" style="min-height:110px;margin-bottom:6px"><canvas id="chart-spss-loss"></canvas></div>
+              <div class="log-box fill-scroll" id="spss-logs" style="max-height:140px"></div>
+            </div>
+
+            <div class="card flex-card">
+              <div class="card-head">
+                <h2 data-tip="Synthesize Macedonian speech 100% on CPU (0 MB GPU VRAM) using your trained compact WORLD parametric voices.">Zero-VRAM CPU Voice Tester (Game Preview)</h2>
+                <button class="btn sm" id="btn-spss-refresh" data-tip="Refresh saved parametric voices.">Refresh</button>
+              </div>
+              <div class="form-stack fill-scroll">
+                <label data-tip="Select trained compact parametric voice (.spss.pt).">Trained Parametric Voice
+                  <select id="spss-voice-sel"></select>
+                </label>
+                <label data-tip="Macedonian Cyrillic sentence (automatically applies Macedonian number expansion & antepenultimate stress rules).">Macedonian Text (Cyrillic)
+                  <textarea id="spss-text" rows="2">Добродојдовте во македонската игра, подготвени ли сте за авантура?</textarea>
+                </label>
+                <div class="form-grid" style="background:var(--panel-2);padding:7px 9px;border-radius:7px;border:1px solid var(--border)">
+                  <label data-tip="Shift voice pitch up or down in real time (RHVoice-style pitch control).">Pitch Shift: <strong id="sp-pitch-v" style="color:var(--accent)">1.00</strong>
+                    <input type="range" id="spss-pitch" min="0.70" max="1.40" step="0.05" value="1.00" />
+                  </label>
+                  <label data-tip="Speaking speed multiplier (1.00 = normal, 1.20 = faster).">Speed: <strong id="sp-speed-v" style="color:var(--accent)">1.00</strong>
+                    <input type="range" id="spss-speed" min="0.70" max="1.40" step="0.05" value="1.00" />
+                  </label>
+                  <label class="span-2" data-tip="WORLD aperiodicity multiplier (lower = cleaner/sharper, higher = breathier/whispery).">Breathiness: <strong id="sp-breath-v" style="color:var(--accent)">1.00</strong>
+                    <input type="range" id="spss-breath" min="0.40" max="1.40" step="0.05" value="1.00" />
+                  </label>
+                </div>
+                <div class="btn-row">
+                  <button class="btn sm primary" id="btn-spss-synth" data-tip="Runs 100% on CPU with 0 MB GPU VRAM using the WORLD vocoder.">Synthesize on CPU (0 MB VRAM)</button>
+                </div>
+                <audio id="spss-audio" controls class="full-audio"></audio>
+                <div class="muted" id="spss-metrics">CPU RTF: — | Size: — MB | Duration: —</div>
+                <div class="table-wrap" style="max-height:140px">
+                  <table>
+                    <thead><tr><th>Voice File</th><th>Size</th><th>Epochs</th><th>Clips</th><th>Val Loss</th></tr></thead>
+                    <tbody id="spss-voices-tbody"></tbody>
+                  </table>
+                </div>
+              </div>
             </div>
           </div>
         </section>

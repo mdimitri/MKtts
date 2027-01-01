@@ -56,6 +56,7 @@
     if (tabName === "tester") refreshPreviews();
     if (tabName === "charts" && state.selectedRunId) loadRunDetails(state.selectedRunId);
     if (tabName === "runs") refreshRunsList(state.selectedRunId);
+    if (tabName === "parametric") refreshParametric();
     // Resize any Chart.js instances inside newly visible panel
     setTimeout(() => Object.values(state.charts).forEach((ch) => ch && ch.resize && ch.resize()), 40);
   }
@@ -1247,6 +1248,14 @@
           refreshDataset();
           setTimeout(() => banner.classList.add("hidden"), 6000);
         }
+      } else if (msg.type === "spss_log") {
+        const el = $("spss-logs");
+        if (el) {
+          el.textContent += (el.textContent ? "\n" : "") + msg.line;
+          el.scrollTop = el.scrollHeight;
+        }
+      } else if (msg.type === "spss_update") {
+        refreshParametric();
       } else if (msg.type === "run_log" && msg.run_id === state.selectedRunId) {
         const logEl = $("run-logs");
         logEl.textContent += (logEl.textContent ? "\n" : "") + msg.line;
@@ -1265,6 +1274,120 @@
     };
     ws.onclose = () => setTimeout(connectWS, 2000);
   }
+
+  // ---- RHVoice / WORLD Parametric SPSS Lab ----
+  async function refreshParametric() {
+    try {
+      const d = await api("/api/parametric/summary");
+      $("spss-m-hrs").textContent = `${((d.pool_male?.duration_sec || 0) / 3600).toFixed(2)} h`;
+      $("spss-m-cnt").textContent = `${d.pool_male?.clips || 0} clips`;
+      $("spss-f-hrs").textContent = `${((d.pool_female?.duration_sec || 0) / 3600).toFixed(2)} h`;
+      $("spss-f-cnt").textContent = `${d.pool_female?.clips || 0} clips`;
+      $("spss-voice-cnt").textContent = String((d.voices || []).length);
+
+      const sel = $("spss-voice-sel");
+      const prev = sel.value;
+      sel.innerHTML = (d.voices || []).length
+        ? d.voices.map((v) => `<option value="${v.id}">${v.id} (${v.size_mb} MB · ep ${v.epochs || "?"})</option>`).join("")
+        : `<option value="">No parametric voices trained yet</option>`;
+      if (prev && (d.voices || []).some((v) => v.id === prev)) sel.value = prev;
+
+      const tbody = $("spss-voices-tbody");
+      tbody.innerHTML = (d.voices || []).length
+        ? d.voices
+            .map(
+              (v) =>
+                `<tr><td><code>${v.filename}</code></td><td><strong>${v.size_mb} MB</strong></td><td>${v.epochs ?? "—"}</td><td>${v.clips_used ?? "—"}</td><td>${v.val_loss ?? "—"}</td></tr>`
+            )
+            .join("")
+        : `<tr><td colspan="5" class="muted">Click Train Generic Male or Generic Female on the left to build your first ~2.5 MB voice.</td></tr>`;
+
+      const logEl = $("spss-logs");
+      if (logEl && d.logs) {
+        logEl.textContent = d.logs.join("\n");
+        logEl.scrollTop = logEl.scrollHeight;
+      }
+
+      const hist = d.history || [];
+      makeOrUpdateChart("spssLoss", "chart-spss-loss", {
+        type: "line",
+        data: {
+          labels: hist.map((h) => `ep${h.epoch}`),
+          datasets: [
+            { label: "SPSS Train", data: hist.map((h) => h.train_loss), borderColor: "#38bdf8", tension: 0.2, pointRadius: 0 },
+            { label: "SPSS Val", data: hist.map((h) => h.val_loss), borderColor: "#f59e0b", tension: 0.2, pointRadius: 2 },
+          ],
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          plugins: { legend: { labels: { color: "#cbd5e1" } } },
+          scales: { x: { ticks: { color: "#8fa3bf" } }, y: { ticks: { color: "#8fa3bf" } } },
+        },
+      });
+    } catch {}
+  }
+
+  async function startParametricTrain(gender) {
+    try {
+      const f0Val = $("spss-f0").value.trim();
+      await api("/api/parametric/train", {
+        method: "POST",
+        body: JSON.stringify({
+          gender,
+          max_epochs: Number($("spss-epochs").value || 50),
+          batch_size: Number($("spss-batch").value || 24),
+          max_clips: Number($("spss-maxclips").value || 4000),
+          target_f0_hz: f0Val ? Number(f0Val) : null,
+        }),
+      });
+      toast(`Started Generic ${gender} WORLD SPSS training — watch the top progress dock!`);
+    } catch (err) {
+      toast(`SPSS start failed: ${err.message}`);
+    }
+  }
+
+  $("btn-spss-train-m")?.addEventListener("click", () => startParametricTrain("male"));
+  $("btn-spss-train-f")?.addEventListener("click", () => startParametricTrain("female"));
+  $("btn-spss-stop")?.addEventListener("click", async () => {
+    await api("/api/parametric/stop", { method: "POST" });
+    toast("Stopping parametric training...");
+  });
+  $("btn-spss-refresh")?.addEventListener("click", refreshParametric);
+
+  [
+    ["spss-pitch", "sp-pitch-v"],
+    ["spss-speed", "sp-speed-v"],
+    ["spss-breath", "sp-breath-v"],
+  ].forEach(([id, lbl]) => {
+    $(id)?.addEventListener("input", () => {
+      $(lbl).textContent = Number($(id).value).toFixed(2);
+    });
+  });
+
+  $("btn-spss-synth")?.addEventListener("click", async () => {
+    const voiceId = $("spss-voice-sel").value;
+    const text = $("spss-text").value.trim();
+    if (!voiceId) return toast("Train a Generic Male or Generic Female voice first.");
+    if (!text) return toast("Enter Macedonian text first.");
+    try {
+      const res = await api("/api/parametric/synthesize", {
+        method: "POST",
+        body: JSON.stringify({
+          voice_id: voiceId,
+          text,
+          pitch_shift: Number($("spss-pitch").value || 1.0),
+          speed: Number($("spss-speed").value || 1.0),
+          breathiness: Number($("spss-breath").value || 1.0),
+        }),
+      });
+      $("spss-audio").src = `${res.wav_url}?t=${Date.now()}`;
+      $("spss-audio").play().catch(() => {});
+      $("spss-metrics").textContent = `CPU RTF: ${res.rtf} (0 MB GPU VRAM) | Size: ${res.model_size_mb} MB | Duration: ${res.duration_sec}s`;
+    } catch (err) {
+      toast(`Synthesis failed: ${err.message}`);
+    }
+  });
 
   // ---- Boot ----
   async function init() {
