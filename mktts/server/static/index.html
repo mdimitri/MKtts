@@ -98,7 +98,8 @@
         </div>
 
         <div class="nav-group">
-          <div class="nav-group-label">PARAMETRIC (CPU)</div>
+          <div class="nav-group-label">CPU GAME MODELS</div>
+          <button class="nav-btn" data-tab="maika" data-tip="MAIKA v2-style Single-Pass CPU Neural TTS (FastSpeech2 + Pitch/Intonation/Energy Adaptor + Vocos 24 kHz + ONNX export). Runs 100% on CPU (0 MB GPU VRAM) with real-time semitone pitch & intonation controls.">MAIKA v2 Lab (CPU)</button>
           <button class="nav-btn" data-tab="parametric" data-tip="RHVoice / FEEIT Suze-style Statistical Parametric Lab (WORLD vocoder + Macedonian antepenultimate stress). Trains ultra-tiny ~2.5 MB Generic Male & Generic Female voices that run 100% on CPU (0 MB GPU VRAM) for games.">RHVoice / WORLD Lab</button>
         </div>
       </aside>
@@ -627,6 +628,107 @@
                   <table>
                     <thead><tr><th>Voice File</th><th>Size</th><th>Epochs</th><th>Clips</th><th>Val Loss</th></tr></thead>
                     <tbody id="spss-voices-tbody"></tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+        <!-- ==================== VIEW 9: MAIKA v2 SINGLE-PASS CPU NEURAL LAB ==================== -->
+        <section id="tab-maika" class="tab-panel">
+          <div class="grid-4 compact-stats">
+            <div class="stat-card" data-tip="All approved Macedonian clips available for MAIKA v2 FastSpeech2 training (reuses cached Vocos 24 kHz mels!).">
+              <span class="stat-k">Approved Dataset</span><strong id="mk2-hrs">0.00 h</strong><small id="mk2-cnt">0 clips</small>
+            </div>
+            <div class="stat-card" data-tip="Discovered Male (_M) and Female (_F) speakers. Trained multi-speaker so Generic Male, Generic Female, and individual voices stay crisp without blurring.">
+              <span class="stat-k">Speakers (M / F)</span><strong id="mk2-spks">0</strong><small id="mk2-mf-cnt">0 M · 0 F clips</small>
+            </div>
+            <div class="stat-card" data-tip="Saved MAIKA v2 checkpoints (_best, _epNNN, _final) in compact fp16 (~17 MB each) with 1-click ONNX export.">
+              <span class="stat-k">Saved Checkpoints</span><strong id="mk2-ckpt-cnt">0</strong><small>~17 MB fp16 · ONNX ready</small>
+            </div>
+            <div class="stat-card" data-tip="Single-pass FastSpeech2 + Pitch (semitones) / Intonation / Energy Variance Adaptor + Vocos 24 kHz. Runs 100% on CPU (0 MB GPU VRAM).">
+              <span class="stat-k">Engine</span><strong>MAIKA v2</strong><small>Single-Pass CPU · 0 MB VRAM</small>
+            </div>
+          </div>
+
+          <div class="grid-2 fill-row">
+            <div class="card flex-card">
+              <div class="card-head">
+                <h2 data-tip="Train MAIKA v2 (FastSpeech2 + Macedonian stress + Pitch/Intonation/Energy Adaptor) on GPU, then run 100% on CPU with 0 MB VRAM.">Train MAIKA v2 (Single-Pass FastSpeech2)</h2>
+                <button class="btn sm danger" id="btn-mk2-stop" data-tip="Stop active MAIKA v2 training and save final checkpoint.">Stop</button>
+              </div>
+              <div class="form-grid" style="margin-bottom:8px;flex-shrink:0">
+                <label data-tip="Optional custom name for this MAIKA v2 training run (leave blank for timestamp).">Run Name
+                  <input type="text" id="mk2-name" placeholder="auto (maika_v2_...)" />
+                </label>
+                <label data-tip="Which voices to include: All Speakers (recommended — gives Generic Male, Generic Female & every speaker), Male only, or Female only.">Voice Scope
+                  <select id="mk2-filter">
+                    <option value="all" selected>All Speakers (Multi-Speaker + Generic M/F)</option>
+                    <option value="male">All Male (_M) Only</option>
+                    <option value="female">All Female (_F) Only</option>
+                  </select>
+                </label>
+                <label data-tip="Training epochs (60–120 is the sweet spot for FastSpeech2 on 5–20 hours of speech).">Epochs
+                  <input type="number" id="mk2-epochs" value="80" min="5" max="400" />
+                </label>
+                <label data-tip="Clips per batch (24–32 fits easily on 8 GB RTX 4070; 48–64 on RTX 5090).">Batch Size
+                  <input type="number" id="mk2-batch" value="24" min="4" max="128" />
+                </label>
+                <label data-tip="AdamW peak learning rate with 2-epoch warmup + cosine decay.">Learning Rate
+                  <input type="number" id="mk2-lr" value="0.0005" step="0.0001" min="0.00005" max="0.005" />
+                </label>
+                <label data-tip="Save an extra snapshot (_ep010, _ep020, ...) every N epochs alongside _best and _final so you can A/B test early vs overfitted checkpoints.">Save Every (ep)
+                  <input type="number" id="mk2-save-every" value="10" min="1" max="100" />
+                </label>
+                <div class="span-2 btn-row">
+                  <button class="btn sm primary" id="btn-mk2-train" data-tip="Starts GPU-accelerated MAIKA v2 training (reuses cached Vocos mels + parallel CPU F0/Energy extraction).">Start MAIKA v2 Training</button>
+                </div>
+              </div>
+              <div class="chart-box-flex" style="min-height:110px;margin-bottom:6px"><canvas id="chart-mk2-loss"></canvas></div>
+              <div class="log-box fill-scroll" id="mk2-logs" style="max-height:140px"></div>
+            </div>
+
+            <div class="card flex-card">
+              <div class="card-head">
+                <h2 data-tip="Synthesize Macedonian speech 100% on CPU (0 MB GPU VRAM) with real-time Speed, Pitch (semitones), Intonation Range, and Energy controls — just like MAIKA v2.">MAIKA v2 CPU Voice Lab (0 MB VRAM)</h2>
+                <button class="btn sm" id="btn-mk2-refresh" data-tip="Refresh saved MAIKA v2 checkpoints.">Refresh</button>
+              </div>
+              <div class="form-stack fill-scroll">
+                <div class="form-grid">
+                  <label data-tip="Choose any saved checkpoint (_best, _ep010, _ep020, _final) to compare early vs best vs overfitted.">Checkpoint
+                    <select id="mk2-ckpt-sel"></select>
+                  </label>
+                  <label data-tip="Select Generic Male, Generic Female, Random NPC, or any individual speaker (sorted by clip count).">Voice / Speaker
+                    <select id="mk2-spk-sel"></select>
+                  </label>
+                </div>
+                <label data-tip="Macedonian Cyrillic text (auto-converts numbers to Macedonian words + applies antepenultimate stress).">Macedonian Text (Cyrillic)
+                  <textarea id="mk2-text" rows="2">Здраво! Јас сум македонски глас трениран со моделот МАИКА верзија два и работам целосно на процесор.</textarea>
+                </label>
+                <div class="form-grid" style="background:var(--panel-2);padding:7px 9px;border-radius:7px;border:1px solid var(--border)">
+                  <label data-tip="Speaking speed multiplier (1.00 = normal, 1.25 = faster, 0.80 = slower).">Speed: <strong id="mk2-speed-v" style="color:var(--accent)">1.00×</strong>
+                    <input type="range" id="mk2-speed" min="0.60" max="1.60" step="0.05" value="1.00" />
+                  </label>
+                  <label data-tip="Shift voice pitch in musical semitones (-6 = deeper, +6 = higher), directly modifying the predicted log-F0 contour.">Pitch (semitones): <strong id="mk2-pitch-v" style="color:var(--accent)">0.0 st</strong>
+                    <input type="range" id="mk2-pitch" min="-6.0" max="6.0" step="0.5" value="0.0" />
+                  </label>
+                  <label data-tip="Intonation / expressiveness range (0.5 = flatter/monotone, 1.0 = natural, 1.6 = very expressive).">Intonation Range: <strong id="mk2-int-v" style="color:var(--accent)">1.00×</strong>
+                    <input type="range" id="mk2-intonation" min="0.50" max="1.80" step="0.05" value="1.00" />
+                  </label>
+                  <label data-tip="Voice energy / projection multiplier.">Energy: <strong id="mk2-eng-v" style="color:var(--accent)">1.00×</strong>
+                    <input type="range" id="mk2-energy" min="0.60" max="1.50" step="0.05" value="1.00" />
+                  </label>
+                </div>
+                <div class="btn-row">
+                  <button class="btn sm primary" id="btn-mk2-synth" data-tip="Single-pass FastSpeech2 + Vocos synthesis running 100% on CPU (0 MB GPU VRAM).">Synthesize on CPU (0 MB VRAM)</button>
+                  <button class="btn sm success" id="btn-mk2-onnx" data-tip="Export selected checkpoint to a portable .onnx file + speaker JSON for C++/Unity/Unreal/Godot/Browser.">Export ONNX</button>
+                </div>
+                <audio id="mk2-audio" controls class="full-audio"></audio>
+                <div class="muted" id="mk2-metrics">CPU RTF: — | Size: — MB | Duration: —</div>
+                <div class="table-wrap" style="max-height:130px">
+                  <table>
+                    <thead><tr><th>Checkpoint</th><th>Size</th><th>Ep</th><th>Val</th><th>ONNX</th></tr></thead>
+                    <tbody id="mk2-models-tbody"></tbody>
                   </table>
                 </div>
               </div>

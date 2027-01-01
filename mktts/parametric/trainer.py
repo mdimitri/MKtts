@@ -166,6 +166,10 @@ class ParametricManager:
         voice_name = f"generic_{gender}_mk"
         voice_path = self.voices_dir() / f"{voice_name}.spss.pt"
         device = "cuda" if torch.cuda.is_available() else "cpu"
+        if device == "cuda":
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
+            torch.backends.cudnn.benchmark = True
 
         try:
             with self.db.connect() as conn:
@@ -193,7 +197,7 @@ class ParametricManager:
 
             t_ext = time.time()
             total_c = len(clips)
-            n_workers = min(12, max(2, (os.cpu_count() or 4) - 2))
+            n_workers = min(30, max(2, (os.cpu_count() or 4) - 2))
             work_args = [
                 (c["id"], str(c["wav_path"]), str(cache_dir / f"{c['id']}.npy"), f0_target)
                 for c in clips
@@ -245,9 +249,9 @@ class ParametricManager:
                     feats = np.load(str(f_path))
                 except Exception:
                     continue
-                if feats.shape[0] == PARAM_DIM:
+                if feats.shape[0] == PARAM_DIM and np.isfinite(feats).all():
                     toks, ling = extract_mk_linguistic_features(c["text"], tokenizer)
-                    if len(toks) >= 3 and feats.shape[1] >= len(toks):
+                    if tokenizer.UNK_ID not in toks and len(toks) >= 3 and feats.shape[1] >= len(toks):
                         items.append((toks, ling, torch.from_numpy(feats.astype(np.float16)).contiguous()))
 
             if len(items) < 8:

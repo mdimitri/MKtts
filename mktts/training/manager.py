@@ -405,8 +405,15 @@ class RunManager:
                 else:
                     mel = torch.load(mel_p, map_location="cpu", weights_only=True)
                 toks = tokenizer.encode(c["text"])
-                # Guard: MAS requires at least 1 mel frame per character token
-                if len(toks) >= 3 and mel.shape[1] >= len(toks):
+                # Hygiene guard: skip stray Latin/UNK tokens, NaNs, or extreme speaking-rate mismatches
+                ratio = float(mel.shape[1]) / float(max(1, len(toks)))
+                if (
+                    tokenizer.UNK_ID not in toks
+                    and len(toks) >= 3
+                    and mel.shape[1] >= len(toks)
+                    and 2.2 <= ratio <= 20.0
+                    and torch.isfinite(mel).all()
+                ):
                     spk_id = speaker_to_id.get(c.get("speaker") or "spk_0", 0)
                     # Keep in fp16 in system RAM (~0.5 GB for 8,000 clips) for zero disk I/O during training
                     items.append((toks, mel.half().contiguous(), spk_id))

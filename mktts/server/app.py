@@ -26,6 +26,7 @@ from ..dataset.speaker import (
 )
 from ..db import Database
 from ..inference.synthesizer import synthesize_preview
+from ..maika.trainer import MaikaV2Manager
 from ..parametric.trainer import ParametricManager
 from ..telemetry import sample_system_telemetry
 from ..training.base import get_git_state
@@ -86,6 +87,7 @@ def _broadcast_with_progress(data: dict[str, Any]) -> None:
 
 run_manager = RunManager(db=db, broadcast_cb=_broadcast_with_progress)
 parametric_manager = ParametricManager(db=db, broadcast_cb=_broadcast_with_progress)
+maika_manager = MaikaV2Manager(db=db, broadcast_cb=_broadcast_with_progress)
 _processing_jobs: dict[str, dict[str, Any]] = {}
 
 
@@ -698,3 +700,105 @@ def api_parametric_audio(preview_id: str) -> FileResponse:
     if not p.exists():
         raise HTTPException(status_code=404, detail="Audio not found")
     return FileResponse(str(p), media_type="audio/wav")
+
+
+# ---- MAIKA v2-Style Single-Pass CPU Neural TTS Lab (FastSpeech2 + Pitch/Intonation + Vocos + ONNX) ----
+class MaikaTrainRequest(BaseModel):
+    run_name: str | None = None
+    max_epochs: int = 80
+    batch_size: int = 24
+    learning_rate: float = 0.0005
+    max_clips: int = 12000
+    save_every_epochs: int = 10
+    speaker_filter: str = "all"
+
+
+class MaikaSynthRequest(BaseModel):
+    model_id: str
+    text: str
+    speaker: str | None = None
+    speed: float = 1.0
+    pitch_semitones: float = 0.0
+    intonation_scale: float = 1.0
+    energy_scale: float = 1.0
+
+
+class MaikaOnnxRequest(BaseModel):
+    model_id: str
+
+
+@app.get("/api/maika/summary")
+def api_maika_summary() -> dict[str, Any]:
+    return maika_manager.get_summary()
+
+
+@app.get("/api/maika/models/{model_id}/speakers")
+def api_maika_model_speakers(model_id: str) -> dict[str, Any]:
+    try:
+        return maika_manager.get_model_speakers(model_id)
+    except Exception as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.post("/api/maika/train")
+def api_maika_train(req: MaikaTrainRequest) -> dict[str, Any]:
+    try:
+        return maika_manager.start_training(
+            run_name=req.run_name,
+            max_epochs=req.max_epochs,
+            batch_size=req.batch_size,
+            learning_rate=req.learning_rate,
+            max_clips=req.max_clips,
+            save_every_epochs=req.save_every_epochs,
+            speaker_filter=req.speaker_filter,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/maika/stop")
+def api_maika_stop() -> dict[str, Any]:
+    return maika_manager.stop_training()
+
+
+@app.post("/api/maika/synthesize")
+def api_maika_synthesize(req: MaikaSynthRequest) -> dict[str, Any]:
+    if not req.text.strip():
+        raise HTTPException(status_code=400, detail="Text cannot be empty")
+    try:
+        return maika_manager.synthesize(
+            model_id=req.model_id,
+            text=req.text.strip(),
+            speaker=req.speaker,
+            speed=req.speed,
+            pitch_semitones=req.pitch_semitones,
+            intonation_scale=req.intonation_scale,
+            energy_scale=req.energy_scale,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/maika/export_onnx")
+def api_maika_export_onnx(req: MaikaOnnxRequest) -> dict[str, Any]:
+    try:
+        return maika_manager.export_onnx(req.model_id)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/maika/audio/{preview_id}")
+def api_maika_audio(preview_id: str) -> FileResponse:
+    p = maika_manager.models_dir() / "previews" / f"{preview_id}.wav"
+    if not p.exists():
+        raise HTTPException(status_code=404, detail="Audio not found")
+    return FileResponse(str(p), media_type="audio/wav")
+
+
+@app.get("/api/maika/onnx/{filename}")
+def api_maika_onnx_download(filename: str) -> FileResponse:
+    safe_name = Path(filename).name
+    p = maika_manager.models_dir() / safe_name
+    if not p.exists() or p.suffix != ".onnx":
+        raise HTTPException(status_code=404, detail="ONNX file not found")
+    return FileResponse(str(p), media_type="application/octet-stream", filename=safe_name)

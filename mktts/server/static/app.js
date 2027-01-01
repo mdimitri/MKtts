@@ -57,6 +57,7 @@
     if (tabName === "charts" && state.selectedRunId) loadRunDetails(state.selectedRunId);
     if (tabName === "runs") refreshRunsList(state.selectedRunId);
     if (tabName === "parametric") refreshParametric();
+    if (tabName === "maika") refreshMaika();
     // Resize any Chart.js instances inside newly visible panel
     setTimeout(() => Object.values(state.charts).forEach((ch) => ch && ch.resize && ch.resize()), 40);
   }
@@ -1256,6 +1257,14 @@
         }
       } else if (msg.type === "spss_update") {
         refreshParametric();
+      } else if (msg.type === "maika_log") {
+        const el = $("mk2-logs");
+        if (el) {
+          el.textContent += (el.textContent ? "\n" : "") + msg.line;
+          el.scrollTop = el.scrollHeight;
+        }
+      } else if (msg.type === "maika_update") {
+        refreshMaika();
       } else if (msg.type === "run_log" && msg.run_id === state.selectedRunId) {
         const logEl = $("run-logs");
         logEl.textContent += (logEl.textContent ? "\n" : "") + msg.line;
@@ -1386,6 +1395,192 @@
       $("spss-metrics").textContent = `CPU RTF: ${res.rtf} (0 MB GPU VRAM) | Size: ${res.model_size_mb} MB | Duration: ${res.duration_sec}s`;
     } catch (err) {
       toast(`Synthesis failed: ${err.message}`);
+    }
+  });
+
+  // ---- MAIKA v2 Single-Pass CPU Neural TTS Lab ----
+  let _mk2BatchAutoSet = false;
+  async function refreshMaikaSpeakers(modelId) {
+    const spkSel = $("mk2-spk-sel");
+    if (!spkSel) return;
+    if (!modelId) {
+      spkSel.innerHTML = `<option value="">Train a MAIKA v2 model first</option>`;
+      return;
+    }
+    try {
+      const prev = spkSel.value;
+      const d = await api(`/api/maika/models/${encodeURIComponent(modelId)}/speakers`);
+      const list = d.speakers || [];
+      const synth = list.filter((x) => x.label);
+      const real = list.filter((x) => !x.label);
+      let html = "";
+      if (synth.length) {
+        html += `<optgroup label="Generic &amp; NPC Voices">${synth
+          .map((x) => `<option value="${x.speaker}">${x.label}</option>`)
+          .join("")}</optgroup>`;
+      }
+      if (real.length) {
+        html += `<optgroup label="Trained Speakers (by clips)">${real
+          .map((x) => `<option value="${x.speaker}">${x.speaker} (${x.count})</option>`)
+          .join("")}</optgroup>`;
+      }
+      spkSel.innerHTML = html || `<option value="">Default speaker</option>`;
+      if (prev && list.some((x) => x.speaker === prev)) {
+        spkSel.value = prev;
+      }
+    } catch {}
+  }
+
+  async function refreshMaika() {
+    try {
+      const d = await api("/api/maika/summary");
+      const ds = d.dataset || {};
+      if (!_mk2BatchAutoSet && d.hardware?.recommended_batch_size && $("mk2-batch")) {
+        $("mk2-batch").value = String(d.hardware.recommended_batch_size);
+        _mk2BatchAutoSet = true;
+      }
+      $("mk2-hrs").textContent = `${((ds.duration_sec || 0) / 3600).toFixed(2)} h`;
+      $("mk2-cnt").textContent = `${ds.clips || 0} clips`;
+      $("mk2-spks").textContent = String(ds.num_speakers || 0);
+      $("mk2-mf-cnt").textContent = `${ds.male_clips || 0} M · ${ds.female_clips || 0} F clips`;
+      $("mk2-ckpt-cnt").textContent = String((d.models || []).length);
+
+      const sel = $("mk2-ckpt-sel");
+      const prev = sel.value;
+      sel.innerHTML = (d.models || []).length
+        ? d.models
+            .map((m) => `<option value="${m.id}">${m.id} (${m.size_mb} MB · ep ${m.epochs ?? "?"} · val ${m.val_loss ?? "—"})</option>`)
+            .join("")
+        : `<option value="">No MAIKA v2 checkpoints yet</option>`;
+      if (prev && (d.models || []).some((m) => m.id === prev)) {
+        sel.value = prev;
+      }
+      if (sel.value) {
+        await refreshMaikaSpeakers(sel.value);
+      } else {
+        await refreshMaikaSpeakers("");
+      }
+
+      const tbody = $("mk2-models-tbody");
+      tbody.innerHTML = (d.models || []).length
+        ? d.models
+            .map(
+              (m) =>
+                `<tr><td><code>${m.filename}</code></td><td><strong>${m.size_mb} MB</strong></td><td>${m.epochs ?? "—"}</td><td>${m.val_loss ?? "—"}</td><td>${
+                  m.onnx_filename
+                    ? `<a href="/api/maika/onnx/${encodeURIComponent(m.onnx_filename)}" class="btn sm" style="padding:2px 6px">ONNX</a>`
+                    : "—"
+                }</td></tr>`
+            )
+            .join("")
+        : `<tr><td colspan="5" class="muted">Click Start MAIKA v2 Training on the left to build your first CPU neural model.</td></tr>`;
+
+      const logEl = $("mk2-logs");
+      if (logEl && d.logs) {
+        logEl.textContent = d.logs.join("\n");
+        logEl.scrollTop = logEl.scrollHeight;
+      }
+
+      const hist = d.history || [];
+      makeOrUpdateChart("maikaLoss", "chart-mk2-loss", {
+        type: "line",
+        data: {
+          labels: hist.map((h) => `ep${h.epoch}`),
+          datasets: [
+            { label: "Train", data: hist.map((h) => h.train_loss), borderColor: "#38bdf8", tension: 0.2, pointRadius: 0 },
+            { label: "Val (EMA)", data: hist.map((h) => h.val_loss), borderColor: "#f59e0b", tension: 0.2, pointRadius: 2 },
+            { label: "Dur", data: hist.map((h) => h.dur_loss), borderColor: "#a78bfa", tension: 0.2, pointRadius: 0, hidden: true },
+            { label: "Pitch", data: hist.map((h) => h.pitch_loss), borderColor: "#34d399", tension: 0.2, pointRadius: 0, hidden: true },
+          ],
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          plugins: { legend: { labels: { color: "#cbd5e1" } } },
+          scales: { x: { ticks: { color: "#8fa3bf" } }, y: { ticks: { color: "#8fa3bf" } } },
+        },
+      });
+    } catch {}
+  }
+
+  $("mk2-ckpt-sel")?.addEventListener("change", () => refreshMaikaSpeakers($("mk2-ckpt-sel").value));
+  $("btn-mk2-refresh")?.addEventListener("click", refreshMaika);
+
+  $("btn-mk2-train")?.addEventListener("click", async () => {
+    try {
+      await api("/api/maika/train", {
+        method: "POST",
+        body: JSON.stringify({
+          run_name: $("mk2-name").value.trim() || null,
+          speaker_filter: $("mk2-filter").value || "all",
+          max_epochs: Number($("mk2-epochs").value || 80),
+          batch_size: Number($("mk2-batch").value || 24),
+          learning_rate: Number($("mk2-lr").value || 0.0005),
+          save_every_epochs: Number($("mk2-save-every").value || 10),
+        }),
+      });
+      toast("Started MAIKA v2 training — watch the top progress dock!");
+    } catch (err) {
+      toast(`MAIKA v2 start failed: ${err.message}`);
+    }
+  });
+
+  $("btn-mk2-stop")?.addEventListener("click", async () => {
+    await api("/api/maika/stop", { method: "POST" });
+    toast("Stopping MAIKA v2 training...");
+  });
+
+  [
+    ["mk2-speed", "mk2-speed-v", "×", 2],
+    ["mk2-pitch", "mk2-pitch-v", " st", 1],
+    ["mk2-intonation", "mk2-int-v", "×", 2],
+    ["mk2-energy", "mk2-eng-v", "×", 2],
+  ].forEach(([id, lbl, suf, dec]) => {
+    $(id)?.addEventListener("input", () => {
+      $(lbl).textContent = `${Number($(id).value).toFixed(dec)}${suf}`;
+    });
+  });
+
+  $("btn-mk2-synth")?.addEventListener("click", async () => {
+    const modelId = $("mk2-ckpt-sel").value;
+    const text = $("mk2-text").value.trim();
+    const speaker = $("mk2-spk-sel").value || null;
+    if (!modelId) return toast("Train a MAIKA v2 model first.");
+    if (!text) return toast("Enter Macedonian text first.");
+    try {
+      const res = await api("/api/maika/synthesize", {
+        method: "POST",
+        body: JSON.stringify({
+          model_id: modelId,
+          text,
+          speaker,
+          speed: Number($("mk2-speed").value || 1.0),
+          pitch_semitones: Number($("mk2-pitch").value || 0.0),
+          intonation_scale: Number($("mk2-intonation").value || 1.0),
+          energy_scale: Number($("mk2-energy").value || 1.0),
+        }),
+      });
+      $("mk2-audio").src = `${res.wav_url}?t=${Date.now()}`;
+      $("mk2-audio").play().catch(() => {});
+      $("mk2-metrics").textContent = `CPU RTF: ${res.rtf} (0 MB GPU VRAM) | Size: ${res.model_size_mb} MB | Duration: ${res.duration_sec}s`;
+    } catch (err) {
+      toast(`MAIKA v2 synthesis failed: ${err.message}`);
+    }
+  });
+
+  $("btn-mk2-onnx")?.addEventListener("click", async () => {
+    const modelId = $("mk2-ckpt-sel").value;
+    if (!modelId) return toast("Select a MAIKA v2 checkpoint first.");
+    try {
+      toast("Exporting ONNX model + speaker JSON...");
+      const res = await api("/api/maika/export_onnx", {
+        method: "POST",
+        body: JSON.stringify({ model_id: modelId }),
+      });
+      toast(`Exported ${res.onnx_filename} (${res.size_mb} MB)!`);
+      refreshMaika();
+    } catch (err) {
+      toast(`ONNX export failed: ${err.message}`);
     }
   });
 

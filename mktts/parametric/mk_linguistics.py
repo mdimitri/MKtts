@@ -6,6 +6,7 @@ from ..dataset.mk_numbers import normalize_mk_numbers
 from ..training.native_engine import MacedonianTokenizer
 
 MK_VOWELS = set("аеиоу")
+LING_DIM = 6
 
 
 def _mark_word_stress(word: str) -> list[float]:
