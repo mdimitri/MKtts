@@ -668,17 +668,17 @@
                     <option value="female">All Female (_F) Only</option>
                   </select>
                 </label>
-                <label data-tip="Training epochs (60–120 is the sweet spot for FastSpeech2 on 5–20 hours of speech).">Epochs
-                  <input type="number" id="mk2-epochs" value="80" min="5" max="400" />
+                <label data-tip="Training epochs (200 ep at BS=32 ≈ 50k steps — optimal for PatchGAN + FastSpeech2 sharpness).">Epochs
+                  <input type="number" id="mk2-epochs" value="200" min="5" max="500" />
                 </label>
-                <label data-tip="Clips per batch (24–32 fits easily on 8 GB RTX 4070; 48–64 on RTX 5090).">Batch Size
-                  <input type="number" id="mk2-batch" value="24" min="4" max="128" />
+                <label data-tip="Clips per batch (32 gives ~50k optimizer steps over 200 ep on RTX 5090; 24 on 8 GB RTX 4070).">Batch Size
+                  <input type="number" id="mk2-batch" value="32" min="4" max="128" />
                 </label>
                 <label data-tip="AdamW peak learning rate with 2-epoch warmup + cosine decay.">Learning Rate
                   <input type="number" id="mk2-lr" value="0.0005" step="0.0001" min="0.00005" max="0.005" />
                 </label>
-                <label data-tip="Save an extra snapshot (_ep010, _ep020, ...) every N epochs alongside _best and _final so you can A/B test early vs overfitted checkpoints.">Save Every (ep)
-                  <input type="number" id="mk2-save-every" value="10" min="1" max="100" />
+                <label data-tip="Save an extra snapshot (_ep020, _ep040, ...) every N epochs alongside _best and _final so you can A/B test early vs overfitted checkpoints.">Save Every (ep)
+                  <input type="number" id="mk2-save-every" value="20" min="1" max="100" />
                 </label>
                 <div class="span-2 btn-row">
                   <button class="btn sm primary" id="btn-mk2-train" data-tip="Starts GPU-accelerated MAIKA v2 training (reuses cached Vocos mels + parallel CPU F0/Energy extraction).">Start MAIKA v2 Training</button>

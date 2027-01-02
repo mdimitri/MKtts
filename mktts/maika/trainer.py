@@ -21,6 +21,7 @@ from ..parametric.mk_linguistics import LING_DIM, extract_mk_linguistic_features
 from ..training.native_engine import MacedonianTokenizer, extract_vocos_mel, load_vocos
 from .model import (
     MKMaikaV2,
+    MelPatchDiscriminator,
     export_maika_onnx,
     extract_prosody_f0_energy,
     synthesize_maika_cpu,
@@ -132,7 +133,7 @@ class MaikaV2Manager:
                 vram_gb = round(props.total_memory / (1024**3), 1)
                 hw["vram_gb"] = vram_gb
                 hw["gpu_name"] = props.name
-                hw["recommended_batch_size"] = 64 if vram_gb >= 22.0 else (32 if vram_gb >= 12.0 else 24)
+                hw["recommended_batch_size"] = 32 if vram_gb >= 12.0 else 24
             except Exception:
                 pass
 
@@ -190,11 +191,11 @@ class MaikaV2Manager:
     def start_training(
         self,
         run_name: str | None = None,
-        max_epochs: int = 80,
-        batch_size: int = 24,
+        max_epochs: int = 200,
+        batch_size: int = 32,
         learning_rate: float = 0.0005,
         max_clips: int = 12000,
-        save_every_epochs: int = 10,
+        save_every_epochs: int = 20,
         speaker_filter: str = "all",
     ) -> dict[str, Any]:
         clean_name = (run_name or f"maika_v2_{time.strftime('%Y%m%d_%H%M%S')}").strip()
@@ -518,28 +519,34 @@ class MaikaV2Manager:
                 d_model=256,
                 num_speakers=len(speaker_to_id),
                 n_enc_layers=4,
-                n_dec_layers=4,
+                n_dec_layers=6,
                 nhead=4,
             ).to(device)
             model.set_norm_stats(m_mean, m_std, f0_mean, f0_std, eng_mean, eng_std)
 
+            disc = MelPatchDiscriminator().to(device)
             ema_model = copy.deepcopy(model).eval()
             for p in ema_model.parameters():
                 p.requires_grad_(False)
 
             n_params = sum(p.numel() for p in model.parameters()) / 1e6
+            gan_start_ep = min(5, max(1, max_epochs // 10))
             self._log(
-                f"MKMaikaV2 ready: {n_params:.2f}M params (~{n_params*2:.1f} MB fp16) | "
+                f"MKMaikaV2 + PatchGAN ready: {n_params:.2f}M params (~{n_params*2:.1f} MB fp16) | "
                 f"train={len(train_items)} | val={len(val_items)} | "
-                f"F0 mean={math.exp(f0_mean):.1f} Hz | BS={batch_size} | LR={learning_rate}"
+                f"F0 mean={math.exp(f0_mean):.1f} Hz | BS={batch_size} | LR={learning_rate} | GAN starts ep {gan_start_ep + 1}"
             )
 
             try:
                 optimizer = torch.optim.AdamW(
                     model.parameters(), lr=learning_rate, betas=(0.9, 0.98), weight_decay=1e-2, fused=(device == "cuda")
                 )
+                opt_d = torch.optim.AdamW(
+                    disc.parameters(), lr=2e-4, betas=(0.8, 0.99), weight_decay=1e-4, fused=(device == "cuda")
+                )
             except Exception:
                 optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate, betas=(0.9, 0.98), weight_decay=1e-2)
+                opt_d = torch.optim.AdamW(disc.parameters(), lr=2e-4, betas=(0.8, 0.99), weight_decay=1e-4)
             total_steps = max(1, max_epochs * math.ceil(len(train_items) / batch_size))
             warmup_steps = min(max(10, 2 * math.ceil(len(train_items) / batch_size)), total_steps // 5)
 
@@ -596,7 +603,7 @@ class MaikaV2Manager:
                         "d_model": 256,
                         "num_speakers": len(speaker_to_id),
                         "n_enc_layers": 4,
-                        "n_dec_layers": 4,
+                        "n_dec_layers": 6,
                         "nhead": 4,
                         "speaker_to_id": speaker_to_id,
                         "model_state": fp16_state,
@@ -645,18 +652,54 @@ class MaikaV2Manager:
                 batches_idx = [order[i : i + batch_size] for i in range(0, n_train, batch_size)]
                 random.shuffle(batches_idx)
 
-                tr_tot, tr_dur, tr_pit, tr_cnt = 0.0, 0.0, 0.0, 0
+                tr_tot, tr_dur, tr_pit, tr_gan, tr_cnt = 0.0, 0.0, 0.0, 0.0, 0
                 samples_done = 0
+                gan_w = 0.0 if ep <= gan_start_ep else min(1.0, float(ep - gan_start_ep) / 5.0)
 
                 for b_i, idxs in enumerate(batches_idx, start=1):
                     if self._stop_event.is_set():
                         break
                     batch = [train_items[k] for k in idxs]
                     toks, ling, t_lens, mels, m_lens, f0s, vuvs, engs, spks = collate(batch)
-                    optimizer.zero_grad(set_to_none=True)
                     with torch.amp.autocast(device_type=device, dtype=amp_dtype, enabled=use_amp):
                         losses = model.compute_loss(toks, ling, t_lens, mels, m_lens, f0s, vuvs, engs, spks)
-                        loss = losses["loss_total"]
+                        loss_recon = losses["loss_total"]
+                        mel_real_n = losses["mel_real_n"]
+                        mel_fake_n = losses["mel_fake_n"]
+
+                    if not torch.isfinite(loss_recon):
+                        continue
+
+                    # 1. Update PatchGAN Mel Discriminator (after warmup)
+                    if gan_w > 0.0:
+                        opt_d.zero_grad(set_to_none=True)
+                        with torch.amp.autocast(device_type=device, dtype=amp_dtype, enabled=use_amp):
+                            d_real, _ = disc(mel_real_n.detach())
+                            d_fake, _ = disc(mel_fake_n.detach())
+                            loss_d = 0.5 * ((d_real - 1.0) ** 2).mean() + 0.5 * (d_fake ** 2).mean()
+                        if torch.isfinite(loss_d):
+                            loss_d.backward()
+                            torch.nn.utils.clip_grad_norm_(disc.parameters(), 1.0)
+                            opt_d.step()
+
+                    # 2. Update Generator (Reconstruction + Delta-Mel + Adversarial + Feature Matching)
+                    optimizer.zero_grad(set_to_none=True)
+                    loss_g_adv = 0.0
+                    if gan_w > 0.0:
+                        with torch.amp.autocast(device_type=device, dtype=amp_dtype, enabled=use_amp):
+                            d_fake_g, fmaps_fake = disc(mel_fake_n)
+                            with torch.no_grad():
+                                _, fmaps_real = disc(mel_real_n)
+                            adv_l = ((d_fake_g - 1.0) ** 2).mean()
+                            fm_l = sum(
+                                torch.nn.functional.l1_loss(ff, fr.detach())
+                                for ff, fr in zip(fmaps_fake, fmaps_real)
+                            ) / float(len(fmaps_fake))
+                            loss = loss_recon + gan_w * (0.15 * adv_l + 2.0 * fm_l)
+                            loss_g_adv = float((0.15 * adv_l + 2.0 * fm_l).item())
+                    else:
+                        loss = loss_recon
+
                     if not torch.isfinite(loss):
                         continue
                     loss.backward()
@@ -671,9 +714,10 @@ class MaikaV2Manager:
                         for ep_p, mp in zip(ema_model.parameters(), model.parameters()):
                             ep_p.data.mul_(ema_decay).add_(mp.data, alpha=1.0 - ema_decay)
 
-                    tr_tot += float(loss.item())
+                    tr_tot += float(loss_recon.item())
                     tr_dur += float(losses["loss_dur"].item())
                     tr_pit += float(losses["loss_pitch"].item())
+                    tr_gan += loss_g_adv
                     tr_cnt += 1
                     samples_done += len(batch)
 
@@ -683,10 +727,11 @@ class MaikaV2Manager:
                         tot_frac = ((ep - 1) + samples_done / max(1, n_train)) / max(1, max_epochs)
                         tot_pct = round(100.0 * tot_frac, 1)
                         eta = el * (1.0 - tot_frac) / max(tot_frac, 1e-4)
+                        gan_tag = f" · GAN {tr_gan/max(1,tr_cnt):.3f}" if gan_w > 0 else " · Warmup"
                         self._emit(
                             {
                                 "type": "job_progress",
-                                "task": f"MAIKA v2 Training ({run_name})",
+                                "task": f"MAIKA v2 + PatchGAN ({run_name})",
                                 "stage": "training",
                                 "pct": tot_pct,
                                 "epoch_pct": ep_pct,
@@ -701,7 +746,7 @@ class MaikaV2Manager:
                                 "eta_sec": round(eta, 1),
                                 "detail": (
                                     f"Epoch {ep}/{max_epochs} · {samples_done}/{n_train} clips · "
-                                    f"Loss {tr_tot/max(1,tr_cnt):.3f} · Pitch {tr_pit/max(1,tr_cnt):.3f}"
+                                    f"Recon {tr_tot/max(1,tr_cnt):.3f} · Pitch {tr_pit/max(1,tr_cnt):.3f}{gan_tag}"
                                 ),
                             }
                         )
@@ -761,9 +806,10 @@ class MaikaV2Manager:
                     saved_tags.append(f"ep{ep:03d}")
 
                 tag_note = f" | SAVED [{', '.join(saved_tags)}]" if saved_tags else ""
+                gan_note = f" | gan={tr_gan/max(1,tr_cnt):.4f}" if gan_w > 0 else " | warmup"
                 self._log(
                     f"Epoch {ep:03d}/{max_epochs} | train={tr_avg:.4f} | val={va_avg:.4f} | "
-                    f"dur={dur_avg:.4f} | pitch={pit_avg:.4f}{tag_note}"
+                    f"dur={dur_avg:.4f} | pitch={pit_avg:.4f}{gan_note}{tag_note}"
                 )
                 self._emit({"type": "maika_update", "run_name": run_name, "epoch": ep})
 

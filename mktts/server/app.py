@@ -705,11 +705,11 @@ def api_parametric_audio(preview_id: str) -> FileResponse:
 # ---- MAIKA v2-Style Single-Pass CPU Neural TTS Lab (FastSpeech2 + Pitch/Intonation + Vocos + ONNX) ----
 class MaikaTrainRequest(BaseModel):
     run_name: str | None = None
-    max_epochs: int = 80
-    batch_size: int = 24
+    max_epochs: int = 200
+    batch_size: int = 32
     learning_rate: float = 0.0005
     max_clips: int = 12000
-    save_every_epochs: int = 10
+    save_every_epochs: int = 20
     speaker_filter: str = "all"
 
 

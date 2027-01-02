@@ -99,6 +99,57 @@ class MelPostNet(nn.Module):
         return self.out_conv(h) * mask
 
 
+class MelPatchDiscriminator(nn.Module):
+    """
+    Spectral-normalized 2D PatchGAN Mel Discriminator (training-only, zero CPU inference cost).
+    Eliminates L1 mel over-smoothing ("mushiness") by enforcing sharp F0 harmonics & consonant edges.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        sn = nn.utils.spectral_norm
+        self.layers = nn.ModuleList(
+            [
+                sn(nn.Conv2d(1, 32, kernel_size=(5, 5), stride=(2, 2), padding=(2, 2))),
+                sn(nn.Conv2d(32, 64, kernel_size=(5, 5), stride=(2, 2), padding=(2, 2))),
+                sn(nn.Conv2d(64, 128, kernel_size=(3, 3), stride=(2, 2), padding=(1, 1))),
+                sn(nn.Conv2d(128, 256, kernel_size=(3, 3), stride=(2, 2), padding=(1, 1))),
+                sn(nn.Conv2d(256, 256, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1))),
+            ]
+        )
+        self.out_conv = sn(nn.Conv2d(256, 1, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1)))
+
+    def forward(self, mel: torch.Tensor) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        # mel: [B, 100, T] -> [B, 1, 100, T]
+        h = mel.unsqueeze(1)
+        fmaps: list[torch.Tensor] = []
+        for conv in self.layers:
+            h = F.leaky_relu(conv(h), 0.2)
+            fmaps.append(h)
+        logits = self.out_conv(h)
+        return logits, fmaps
+
+
+def _interpolate_continuous_f0_batch(f0_frames: torch.Tensor, vuv_frames: torch.Tensor) -> torch.Tensor:
+    """
+    Linearly interpolate log-F0 across unvoiced gaps per utterance.
+    Eliminates unvoiced-phoneme train/inference mismatch and robotic pitch jumps.
+    """
+    f0_np = f0_frames.detach().float().cpu().numpy()
+    vuv_np = vuv_frames.detach().float().cpu().numpy()
+    B, T = f0_np.shape
+    out = np.zeros_like(f0_np, dtype=np.float32)
+    x_all = np.arange(T, dtype=np.float32)
+    for b in range(B):
+        voiced = vuv_np[b] > 0.5
+        if voiced.any():
+            idx = np.where(voiced)[0]
+            out[b] = np.interp(x_all, idx.astype(np.float32), f0_np[b, idx])
+        else:
+            out[b] = 5.05  # fallback ~156 Hz
+    return torch.from_numpy(out).to(device=f0_frames.device, dtype=f0_frames.dtype)
+
+
 class MKMaikaV2(nn.Module):
     """
     MAIKA v2-style Single-Pass CPU Neural TTS (FastSpeech2 + Pitch/Intonation/Energy Variance Adaptor + Vocos 24 kHz).
@@ -115,7 +166,7 @@ class MKMaikaV2(nn.Module):
         d_model: int = 256,
         num_speakers: int = 1,
         n_enc_layers: int = 4,
-        n_dec_layers: int = 4,
+        n_dec_layers: int = 6,
         nhead: int = 4,
     ) -> None:
         super().__init__()
@@ -245,16 +296,14 @@ class MKMaikaV2(nn.Module):
             attn = torch.from_numpy(attn_np).to(device=device, dtype=enc_out.dtype)  # [B, T_txt, T_mel]
             dur_target = attn.sum(dim=-1)  # [B, T_txt]
 
-            # Pool frame-level normalized log-F0 and energy onto each aligned phoneme span
-            f0_n = (f0_frames - self.f0_mean.to(f0_frames.dtype)) / self.f0_std.to(f0_frames.dtype)
+            # Continuous log-F0 interpolated across unvoiced gaps (eliminates unvoiced train/inference mismatch!)
+            f0_cont = _interpolate_continuous_f0_batch(f0_frames, vuv_frames)
+            f0_n = (f0_cont - self.f0_mean.to(f0_frames.dtype)) / self.f0_std.to(f0_frames.dtype)
             eng_n = (eng_frames - self.eng_mean.to(eng_frames.dtype)) / self.eng_std.to(eng_frames.dtype)
 
-            # Voiced-only weighted mean for F0 per phoneme
-            voiced_attn = attn * vuv_frames.unsqueeze(1).to(attn.dtype)  # [B, T_txt, T_mel]
-            voiced_cnt = voiced_attn.sum(dim=-1)  # [B, T_txt]
-            f0_ph_mask = ((voiced_cnt > 0.5) & (text_mask > 0.5)).float()
-            f0_ph_target = (voiced_attn * f0_n.unsqueeze(1).to(attn.dtype)).sum(dim=-1) / voiced_cnt.clamp(min=1.0)
-            f0_ph_target = f0_ph_target * f0_ph_mask
+            # Pool continuous F0 and energy onto EVERY aligned phoneme span
+            f0_ph_target = (attn * f0_n.unsqueeze(1).to(attn.dtype)).sum(dim=-1) / dur_target.clamp(min=1.0)
+            f0_ph_target = f0_ph_target * text_mask
 
             eng_ph_target = (attn * eng_n.unsqueeze(1).to(attn.dtype)).sum(dim=-1) / dur_target.clamp(min=1.0)
             eng_ph_target = eng_ph_target * text_mask
@@ -266,7 +315,7 @@ class MKMaikaV2(nn.Module):
             / (mel_mask.sum() * self.n_mels + 1e-6)
         )
 
-        # 3. Variance Adaptor: Duration + Pitch + Energy
+        # 3. Variance Adaptor: Duration + Continuous Pitch + Energy
         var_in = enc_out + spk_e.unsqueeze(1)
         log_dur_pred = self.dur_pred(enc_out.detach() + spk_e.unsqueeze(1), text_mask)
         log_dur_tgt = torch.log1p(dur_target)
@@ -274,8 +323,8 @@ class MKMaikaV2(nn.Module):
 
         pitch_pred = self.pitch_pred(var_in, text_mask)
         pitch_loss = (
-            (F.l1_loss(pitch_pred, f0_ph_target, reduction="none") * f0_ph_mask).sum()
-            / (f0_ph_mask.sum() + 1e-6)
+            (F.l1_loss(pitch_pred, f0_ph_target, reduction="none") * text_mask).sum()
+            / (text_mask.sum() + 1e-6)
         )
 
         eng_pred = self.energy_pred(var_in, text_mask)
@@ -284,9 +333,15 @@ class MKMaikaV2(nn.Module):
             / (text_mask.sum() + 1e-6)
         )
 
-        # Teacher-forced variance embeddings during training
-        p_emb = self.pitch_emb(f0_ph_target.unsqueeze(1)).transpose(1, 2) * text_mask.unsqueeze(-1)
-        e_emb = self.energy_emb(eng_ph_target.unsqueeze(1)).transpose(1, 2) * text_mask.unsqueeze(-1)
+        # Light scheduled exposure (15% predicted pitch/energy during training) so inference matches training!
+        if self.training and torch.rand(1).item() < 0.15:
+            p_in = pitch_pred.detach()
+            e_in = eng_pred.detach()
+        else:
+            p_in = f0_ph_target
+            e_in = eng_ph_target
+        p_emb = self.pitch_emb(p_in.unsqueeze(1)).transpose(1, 2) * text_mask.unsqueeze(-1)
+        e_emb = self.energy_emb(e_in.unsqueeze(1)).transpose(1, 2) * text_mask.unsqueeze(-1)
         adapted = (enc_out + p_emb + e_emb + spk_e.unsqueeze(1)) * text_mask.unsqueeze(-1)
 
         # 4. Length Regulator + Single-Pass Mel Decoder + PostNet
@@ -302,14 +357,45 @@ class MKMaikaV2(nn.Module):
             / (mel_mask.sum() * self.n_mels + 1e-6)
         )
 
-        total = mel_loss_before + mel_loss_after + 0.5 * prior_loss + dur_loss + 0.4 * pitch_loss + 0.25 * eng_loss
+        # 5. Frequency-Delta & Time-Delta Sharpness Loss (prevents harmonic smearing & mushy consonants!)
+        m3 = mel_mask.unsqueeze(1)
+        df_pred = mel_after[:, 1:, :] - mel_after[:, :-1, :]
+        df_tgt = mel_n[:, 1:, :] - mel_n[:, :-1, :]
+        delta_f_loss = (
+            (F.l1_loss(df_pred, df_tgt, reduction="none") * m3).sum()
+            / (mel_mask.sum() * (self.n_mels - 1) + 1e-6)
+        )
+        if T_mel > 1:
+            mt = m3[:, :, 1:] * m3[:, :, :-1]
+            dt_pred = mel_after[:, :, 1:] - mel_after[:, :, :-1]
+            dt_tgt = mel_n[:, :, 1:] - mel_n[:, :, :-1]
+            delta_t_loss = (
+                (F.l1_loss(dt_pred, dt_tgt, reduction="none") * mt).sum()
+                / (mt.sum() * self.n_mels + 1e-6)
+            )
+        else:
+            delta_t_loss = mel_loss_after.new_zeros(())
+        delta_loss = 0.5 * delta_f_loss + 0.5 * delta_t_loss
+
+        total = (
+            mel_loss_before
+            + mel_loss_after
+            + 0.6 * delta_loss
+            + 0.5 * prior_loss
+            + dur_loss
+            + 0.4 * pitch_loss
+            + 0.25 * eng_loss
+        )
         return {
             "loss_total": total,
             "loss_mel": mel_loss_after,
+            "loss_delta": delta_loss,
             "loss_prior": prior_loss,
             "loss_dur": dur_loss,
             "loss_pitch": pitch_loss,
             "loss_energy": eng_loss,
+            "mel_real_n": mel_n * m3,
+            "mel_fake_n": mel_after * m3,
         }
 
     @torch.no_grad()
